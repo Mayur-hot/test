@@ -23,6 +23,7 @@
 #include <sys/inotify.h>
 #include <csignal>
 #include <poll.h>
+#include <chrono>
 static volatile sig_atomic_t g_running = 1;
 
 PFNGLXBINDTEXIMAGEEXTPROC glXBindTexImageEXT = nullptr;
@@ -35,8 +36,9 @@ struct Config {
     float shadow_size = 16.0f;
     float wobble_strength = 0.40f;
     float magic_lamp_speed = 0.14f;
+    float fade_speed = 0.14f;
     float inactive_dim = 0.12f;
-    int vsync = 0;
+    int vsync = 1;
 };
 
 const char* vertex_shader_src = R"(
@@ -51,15 +53,27 @@ uniform vec4 uWinRect;
 uniform float uScale;
 uniform vec2 uWobbleOffset;
 uniform float uMinimizeProgress;
+uniform vec2 uDockTarget;
 
 void main() {
     vec2 center = uWinRect.xy + uWinRect.zw * 0.5;
     vec2 scaledSize = uWinRect.zw * uScale;
-    float minScale = 1.0 - (uMinimizeProgress * 0.14);
-    vec2 finalSize = scaledSize * minScale;
-    vec2 finalTopLeft = center - finalSize * 0.5 + vec2(0.0, uMinimizeProgress * 28.0);
+    vec2 topLeft = center - scaledSize * 0.5;
     vec2 wobble = uWobbleOffset * (aPos.y * aPos.y) * 1.25;
-    vec2 pixelPos = finalTopLeft + aPos * finalSize + wobble;
+    vec2 pixelPos = topLeft + aPos * scaledSize + wobble;
+
+    if (uMinimizeProgress > 0.001) {
+        bool dockTop = (uDockTarget.y < uScreenSize.y * 0.5);
+        float yNorm = dockTop ? (1.0 - aPos.y) : aPos.y;
+        float yFactor = clamp((yNorm + uMinimizeProgress * 1.35) - 0.35, 0.0, 1.0);
+        float curve = smoothstep(0.0, 1.0, yFactor) * uMinimizeProgress;
+        float funnelWidth = mix(scaledSize.x, 36.0, curve);
+        float targetX = mix(center.x, uDockTarget.x, curve);
+        float localX = (aPos.x - 0.5) * funnelWidth;
+        float wave = sin(aPos.y * 3.1415926) * 16.0 * curve * sign(uDockTarget.x - center.x);
+        pixelPos.x = targetX + localX + wave;
+        pixelPos.y = mix(pixelPos.y, uDockTarget.y, pow(uMinimizeProgress, 1.35) * (0.35 + 0.65 * yNorm));
+    }
 
     FragPos = aPos * uWinRect.zw;
     TexCoord = aTexCoord;
@@ -111,6 +125,9 @@ void main() {
             baseRGB = blurredBg * (1.0 - texColor.a) + texColor.rgb;
         }
         baseRGB = mix(baseRGB, vec3(0.05, 0.06, 0.09), uDimAmount);
+        float borderBand = smoothstep(-1.8, -0.8, dist) * (1.0 - smoothstep(-0.8, 0.2, dist));
+        float borderAlpha = (uDimAmount < 0.01) ? 0.16 : 0.07;
+        baseRGB = mix(baseRGB, vec3(0.85, 0.90, 0.98), borderBand * borderAlpha);
         vec4 shadowCol = vec4(0.0, 0.0, 0.0, shadowAlpha);
         vec4 finalCol = mix(shadowCol, vec4(baseRGB, 1.0), winAlpha);
         FragColor = vec4(finalCol.rgb, finalCol.a * uOpacity);
@@ -188,15 +205,20 @@ struct ManagedWindow {
     GLXPixmap glx_pixmap = 0;
     GLuint texture = 0;
     xcb_damage_damage_t damage = XCB_NONE;
+    xcb_damage_damage_t child_damage = XCB_NONE;
     bool closing = false;
     bool minimizing = false;
+    bool minimized_hidden = false;
     bool no_decor = false;
     bool has_alpha = false;
+    bool is_fullscreen = false;
+    float hover_scale = 1.0f;
     float opacity = 0.0f;
     float rule_opacity = 1.0f;
-    float scale = 0.95f;
+    float scale = 0.94f;
     float dim = 0.0f;
     float minimize_progress = 0.0f;
+    float icon_x = -1.0f, icon_y = -1.0f;
     float wobble_x = 0.0f, wobble_y = 0.0f;
     float vel_x = 0.0f, vel_y = 0.0f;
 };
@@ -215,7 +237,8 @@ private:
 
     GLuint shader_prog = 0, kawase_down_prog = 0, kawase_up_prog = 0, wp_prog = 0;
     GLint u_screen_size, u_win_rect, u_win_size, u_scale, u_opacity, u_radius, u_shadow_size;
-    GLint u_dim_amount, u_no_decor, u_use_blur, u_wobble, u_min_prog, u_win_tex, u_blur_tex;
+    GLint u_dim_amount, u_no_decor, u_use_blur, u_wobble, u_min_prog, u_dock_target, u_win_tex, u_blur_tex;
+    GLint u_down_half = -1, u_up_half = -1;
     GLuint mesh_vao = 0, mesh_vbo = 0, quad_vao = 0, quad_vbo = 0;
     int mesh_vertex_count = 0;
 
@@ -234,7 +257,9 @@ private:
     xcb_window_t active_client = XCB_NONE;
     xcb_window_t cached_focused_frame = XCB_NONE;
     bool expose_overview = false;
+    float expose_progress = 0.0f;
     bool blur_dirty = true;
+    bool was_idle = false;
     int redraw_frames = 1;
     int damage_event_base = 0;
     int inotify_fd = -1;
@@ -242,9 +267,13 @@ private:
     xcb_timestamp_t last_key_time = 0;
 
     xcb_atom_t atom_win_type, atom_dock, atom_desktop, atom_notification, atom_popup;
-    xcb_atom_t atom_wm_state, atom_state_hidden, atom_root_pmap, atom_active_win, atom_icccm_state;
+    xcb_atom_t atom_wm_state, atom_state_hidden, atom_state_fullscreen, atom_root_pmap, atom_active_win, atom_icccm_state, atom_icon_geom;
+    xcb_window_t owner_win = XCB_NONE;
+    xcb_window_t hot_corner_win = XCB_NONE;
+    int hover_x = -1, hover_y = -1;
 
     void load_config() {
+        opacity_rules.clear();
         const char* home = getenv("HOME");
         if (!home) return;
         std::ifstream file(std::string(home) + "/.config/my_compositor.conf");
@@ -252,33 +281,24 @@ private:
         while (std::getline(file, line)) {
             auto eq = line.find('=');
             if (eq == std::string::npos) continue;
-            std::string k = line.substr(0, eq);
-            float v = 0.0f; try { v = std::stof(line.substr(eq + 1)); } catch (...) { continue; }
+            std::string k = line.substr(0, eq), val = line.substr(eq + 1);
+            if (k == "opacity_rule") {
+                auto colon = val.find(':');
+                if (colon != std::string::npos) {
+                    std::string cls = val.substr(0, colon);
+                    for (char& c : cls) c = std::tolower(c);
+                    try { opacity_rules[cls] = std::clamp(std::stof(val.substr(colon + 1)), 0.1f, 1.0f); } catch (...) {}
+                }
+                continue;
+            }
+            float v = 0.0f; try { v = std::stof(val); } catch (...) { continue; }
             if (k == "corner_radius") cfg.corner_radius = v;
             else if (k == "shadow_size") cfg.shadow_size = v;
             else if (k == "wobble_strength") cfg.wobble_strength = v;
             else if (k == "magic_lamp_speed") cfg.magic_lamp_speed = v;
+            else if (k == "fade_speed") cfg.fade_speed = std::clamp(v, 0.03f, 0.5f);
             else if (k == "inactive_dim") cfg.inactive_dim = v;
             else if (k == "vsync") cfg.vsync = (int)v;
-        }
-    }
-
-    void parse_opacity_rules() {
-        opacity_rules.clear();
-        const char* home = getenv("HOME");
-        if (!home) return;
-        std::ifstream file(std::string(home) + "/.config/my_compositor.conf");
-        std::string line;
-        while (std::getline(file, line)) {
-            if (line.rfind("opacity_rule=", 0) == 0) {
-                std::string rule = line.substr(13);
-                auto colon = rule.find(':');
-                if (colon != std::string::npos) {
-                    std::string cls = rule.substr(0, colon);
-                    for (char& c : cls) c = std::tolower(c);
-                    try { opacity_rules[cls] = std::clamp(std::stof(rule.substr(colon + 1)), 0.1f, 1.0f); } catch (...) {}
-                }
-            }
         }
     }
 
@@ -313,6 +333,20 @@ private:
             free(tree);
         }
         return found;
+    }
+
+    void update_icon_geometry(ManagedWindow& mw) {
+        auto check_geom = [&](xcb_window_t w) -> bool {
+            auto* r = xcb_get_property_reply(conn, xcb_get_property(conn, 0, w, atom_icon_geom, XCB_ATOM_CARDINAL, 0, 4), nullptr);
+            bool ok = false;
+            if (r && r->format == 32 && xcb_get_property_value_length(r) >= 16) {
+                uint32_t* v = (uint32_t*)xcb_get_property_value(r);
+                if (v[2] > 0 && v[3] > 0) { mw.icon_x = v[0] + v[2] * 0.5f; mw.icon_y = v[1] + v[3] * 0.5f; ok = true; }
+            }
+            free(r);
+            return ok;
+        };
+        if (!check_geom(mw.id) && mw.client_id != XCB_NONE) check_geom(mw.client_id);
     }
 
     bool is_window_minimized(xcb_window_t win) {
@@ -432,7 +466,7 @@ private:
         kawase_up_prog = link_program(simple_quad_vs, kawase_up_fs);
         wp_prog = link_program(simple_quad_vs, wallpaper_fs);
 
-        u_screen_size = glGetUniformLocation(shader_prog, "uScreenSize");
+        u_screen_size = u_screen_size;
         u_win_rect = glGetUniformLocation(shader_prog, "uWinRect");
         u_win_size = glGetUniformLocation(shader_prog, "uWinSize");
         u_scale = glGetUniformLocation(shader_prog, "uScale");
@@ -444,8 +478,11 @@ private:
         u_use_blur = glGetUniformLocation(shader_prog, "uUseBlur");
         u_wobble = glGetUniformLocation(shader_prog, "uWobbleOffset");
         u_min_prog = glGetUniformLocation(shader_prog, "uMinimizeProgress");
+        u_dock_target = glGetUniformLocation(shader_prog, "uDockTarget");
         u_win_tex = glGetUniformLocation(shader_prog, "uWindowTex");
         u_blur_tex = glGetUniformLocation(shader_prog, "uBlurTex");
+        u_down_half = u_down_half;
+        u_up_half = u_up_half;
 
         int sw = screen->width_in_pixels, sh = screen->height_in_pixels;
         setup_fbo(scene_fbo, scene_tex, sw, sh);
@@ -502,18 +539,14 @@ private:
 
     void refresh_window_texture(ManagedWindow& mw) {
         if (mw.damage != XCB_NONE) xcb_damage_subtract(conn, mw.damage, XCB_NONE, XCB_NONE);
-        if (mw.glx_pixmap && !mw.closing && !mw.minimizing) {
-            glBindTexture(GL_TEXTURE_2D, mw.texture);
-            glXReleaseTexImageEXT(dpy, mw.glx_pixmap, GLX_FRONT_LEFT_EXT);
-            glXBindTexImageEXT(dpy, mw.glx_pixmap, GLX_FRONT_LEFT_EXT, nullptr);
-        }
+        if (mw.child_damage != XCB_NONE) xcb_damage_subtract(conn, mw.child_damage, XCB_NONE, XCB_NONE);
     }
     void set_overlay_passthrough(bool passthrough) {
         if (cached_esc) {
             if (!passthrough) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_ANY, cached_esc, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
             else xcb_ungrab_key(conn, cached_esc, screen->root, XCB_MOD_MASK_ANY);
         }
-        uint32_t mask = passthrough ? 0 : XCB_EVENT_MASK_BUTTON_PRESS;
+        uint32_t mask = passthrough ? 0 : (XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_POINTER_MOTION);
         xcb_change_window_attributes(conn, overlay_win, XCB_CW_EVENT_MASK, &mask);
         if (glx_overlay_win) xcb_change_window_attributes(conn, glx_overlay_win, XCB_CW_EVENT_MASK, &mask);
         if (passthrough) {
@@ -550,11 +583,13 @@ private:
             ptr += sizeof(struct inotify_event) + ev->len;
         }
         if (reload) {
+            int prev_vsync = cfg.vsync;
             load_config();
-            parse_opacity_rules();
+            
             for (auto& kv : windows) kv.second.rule_opacity = kv.second.no_decor ? 1.0f : get_window_rule_opacity(kv.first);
-            if (glXSwapIntervalEXT) glXSwapIntervalEXT(dpy, overlay_win, cfg.vsync);
-            redraw_frames = 2;
+            if (glXSwapIntervalEXT && cfg.vsync != prev_vsync) glXSwapIntervalEXT(dpy, glx_overlay_win, cfg.vsync);
+            blur_dirty = true;
+            redraw_frames = 1;
         }
     }
 
@@ -576,13 +611,13 @@ private:
         int sw = screen->width_in_pixels, sh = screen->height_in_pixels;
         glBindVertexArray(quad_vao); glDisable(GL_BLEND); glUseProgram(kawase_down_prog);
         glBindFramebuffer(GL_FRAMEBUFFER, blur_fbo[0]); glViewport(0, 0, sw / 2, sh / 2);
-        glUniform2f(glGetUniformLocation(kawase_down_prog, "uHalfPixel"), 0.5f / (sw / 2), 0.5f / (sh / 2));
+        glUniform2f(u_down_half, 0.5f / (sw / 2), 0.5f / (sh / 2));
         glBindTexture(GL_TEXTURE_2D, scene_tex); glDrawArrays(GL_TRIANGLES, 0, 6);
         glBindFramebuffer(GL_FRAMEBUFFER, blur_fbo[1]); glViewport(0, 0, sw / 4, sh / 4);
-        glUniform2f(glGetUniformLocation(kawase_down_prog, "uHalfPixel"), 0.5f / (sw / 4), 0.5f / (sh / 4));
+        glUniform2f(u_down_half, 0.5f / (sw / 4), 0.5f / (sh / 4));
         glBindTexture(GL_TEXTURE_2D, blur_tex[0]); glDrawArrays(GL_TRIANGLES, 0, 6);
         glUseProgram(kawase_up_prog); glBindFramebuffer(GL_FRAMEBUFFER, blur_fbo[0]); glViewport(0, 0, sw / 2, sh / 2);
-        glUniform2f(glGetUniformLocation(kawase_up_prog, "uHalfPixel"), 0.5f / (sw / 2), 0.5f / (sh / 2));
+        glUniform2f(u_up_half, 0.5f / (sw / 2), 0.5f / (sh / 2));
         glBindTexture(GL_TEXTURE_2D, blur_tex[1]); glDrawArrays(GL_TRIANGLES, 0, 6);
         glEnable(GL_BLEND);
     }
@@ -595,7 +630,7 @@ private:
     }
 public:
     bool init() {
-        load_config(); parse_opacity_rules(); init_config_watcher();
+        load_config();  init_config_watcher();
         dpy = XOpenDisplay(nullptr); if (!dpy) return false;
         XSetErrorHandler([](Display*, XErrorEvent*) -> int { return 0; });
         conn = XGetXCBConnection(dpy); XSetEventQueueOwner(dpy, XCBOwnsEventQueue);
@@ -611,17 +646,26 @@ public:
         atom_win_type = get_atom("_NET_WM_WINDOW_TYPE"); atom_dock = get_atom("_NET_WM_WINDOW_TYPE_DOCK");
         atom_desktop = get_atom("_NET_WM_WINDOW_TYPE_DESKTOP"); atom_notification = get_atom("_NET_WM_WINDOW_TYPE_NOTIFICATION");
         atom_popup = get_atom("_NET_WM_WINDOW_TYPE_POPUP_MENU"); atom_wm_state = get_atom("_NET_WM_STATE");
-        atom_state_hidden = get_atom("_NET_WM_STATE_HIDDEN"); atom_root_pmap = get_atom("_XROOTPMAP_ID");
+        atom_state_hidden = get_atom("_NET_WM_STATE_HIDDEN");
+        atom_state_fullscreen = get_atom("_NET_WM_STATE_FULLSCREEN"); atom_root_pmap = get_atom("_XROOTPMAP_ID");
         atom_active_win = get_atom("_NET_ACTIVE_WINDOW"); atom_icccm_state = get_atom("WM_STATE");
+        atom_icon_geom = get_atom("_NET_WM_ICON_GEOMETRY");
 
-        xcb_window_t owner_win = xcb_generate_id(conn);
+        owner_win = xcb_generate_id(conn);
         xcb_create_window(conn, XCB_COPY_FROM_PARENT, owner_win, screen->root, 0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_ONLY, screen->root_visual, 0, nullptr);
         xcb_set_selection_owner(conn, owner_win, get_atom("_NET_WM_CM_S0"), XCB_CURRENT_TIME);
         xcb_composite_redirect_subwindows(conn, screen->root, XCB_COMPOSITE_REDIRECT_MANUAL);
         auto* ov = xcb_composite_get_overlay_window_reply(conn, xcb_composite_get_overlay_window(conn, screen->root), nullptr);
         if (!ov) return false;
         overlay_win = ov->overlay_win; free(ov);
+        uint32_t ov_override = 1;
+        xcb_change_window_attributes(conn, overlay_win, XCB_CW_OVERRIDE_REDIRECT, &ov_override);
         xcb_composite_unredirect_window(conn, overlay_win, XCB_COMPOSITE_REDIRECT_MANUAL);
+        hot_corner_win = xcb_generate_id(conn);
+        uint32_t hc_mask = XCB_EVENT_MASK_ENTER_WINDOW;
+        xcb_create_window(conn, XCB_COPY_FROM_PARENT, hot_corner_win, screen->root, 0, 0, 2, 2, 0,
+                          XCB_WINDOW_CLASS_INPUT_ONLY, screen->root_visual, XCB_CW_EVENT_MASK, &hc_mask);
+        xcb_map_window(conn, hot_corner_win);
 
         uint32_t mask = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
         xcb_change_window_attributes(conn, screen->root, XCB_CW_EVENT_MASK, &mask);
@@ -640,11 +684,24 @@ public:
         if (f3) { for (int i = 0; i < c3; ++i) { int v = 0; glXGetFBConfigAttrib(dpy, f3[i], GLX_VISUAL_ID, &v); if ((xcb_visualid_t)v == screen->root_visual) { ov_cfg = f3[i]; break; } } XFree(f3); }
         if (f2) XFree(f2);
         gl_ctx = glXCreateNewContext(dpy, ov_cfg, GLX_RGBA_TYPE, nullptr, True); XFree(f1);
-        glx_overlay_win = glXCreateWindow(dpy, ov_cfg, overlay_win, nullptr); set_overlay_passthrough(true);
+        glx_overlay_win = glXCreateWindow(dpy, ov_cfg, overlay_win, nullptr);
+        uint32_t glx_ov_override = 1;
+        xcb_change_window_attributes(conn, glx_overlay_win, XCB_CW_OVERRIDE_REDIRECT, &glx_ov_override);
+        xcb_atom_t skip_tb = get_atom("_NET_WM_STATE_SKIP_TASKBAR");
+        xcb_atom_t skip_pg = get_atom("_NET_WM_STATE_SKIP_PAGER");
+        xcb_atom_t skip_states[2] = { skip_tb, skip_pg };
+        for (xcb_window_t w : {overlay_win, (xcb_window_t)glx_overlay_win, owner_win}) {
+            if (w != XCB_NONE) {
+                xcb_change_property(conn, XCB_PROP_MODE_REPLACE, w, atom_win_type, XCB_ATOM_ATOM, 32, 1, &atom_desktop);
+                xcb_change_property(conn, XCB_PROP_MODE_REPLACE, w, atom_wm_state, XCB_ATOM_ATOM, 32, 2, skip_states);
+            }
+        }
+        set_overlay_passthrough(true);
         glXMakeCurrent(dpy, glx_overlay_win, gl_ctx);
-        if (glXSwapIntervalEXT) glXSwapIntervalEXT(dpy, glx_overlay_win, 0);
+        if (glXSwapIntervalEXT) glXSwapIntervalEXT(dpy, glx_overlay_win, cfg.vsync);
 
         glEnable(GL_BLEND); glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        dirty_windows.reserve(16); stacking_order.reserve(32); last_overview_slots.reserve(16);
         setup_gl_resources(); update_wallpaper(); update_active_window();
         auto* tree = xcb_query_tree_reply(conn, xcb_query_tree(conn, screen->root), nullptr);
         if (tree) { xcb_window_t* ch = xcb_query_tree_children(tree); for (int i = 0; i < xcb_query_tree_children_length(tree); ++i) add_window(ch[i]); free(tree); }
@@ -652,11 +709,19 @@ public:
     }
 
     void add_window(xcb_window_t win, bool from_map_event = false) {
-        if (win == overlay_win || win == screen->root) return;
+        if (win == overlay_win || win == glx_overlay_win || win == owner_win || win == screen->root || win == hot_corner_win) return;
         if (windows.count(win)) {
             ManagedWindow& mw = windows[win];
-            mw.closing = false; mw.minimizing = false; mw.minimize_progress = 0.0f;
-            mw.opacity = mw.no_decor ? 1.0f : 0.15f; mw.scale = mw.no_decor ? 1.0f : 0.95f;
+            bool was_minimized = (mw.minimizing || mw.minimized_hidden);
+            mw.closing = false; mw.minimizing = false; mw.minimized_hidden = false;
+            if (was_minimized) {
+                update_icon_geometry(mw);
+                mw.minimize_progress = std::max(mw.minimize_progress, 0.95f);
+                mw.opacity = 1.0f; mw.scale = 1.0f;
+            } else {
+                mw.minimize_progress = 0.0f;
+                mw.opacity = mw.no_decor ? 1.0f : 0.0f; mw.scale = mw.no_decor ? 1.0f : 0.94f;
+            }
             bind_window_texture(mw); blur_dirty = true; redraw_frames = 1; return;
         }
         auto* attr = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, win), nullptr);
@@ -664,19 +729,28 @@ public:
         if (!attr || !geom || (!from_map_event && attr->map_state != XCB_MAP_STATE_VIEWABLE) || attr->_class == XCB_WINDOW_CLASS_INPUT_ONLY) { free(attr); free(geom); return; }
         ManagedWindow mw; mw.id = win; mw.client_id = resolve_client_window(win);
         mw.x = geom->x; mw.y = geom->y; mw.width = geom->width; mw.height = geom->height;
-        mw.no_decor = attr->override_redirect || check_wm_tree_prop(win, atom_win_type, {atom_dock, atom_desktop, atom_notification, atom_popup});
+        mw.is_fullscreen = check_wm_tree_prop(win, atom_wm_state, {atom_state_fullscreen});
+        mw.no_decor = mw.is_fullscreen || attr->override_redirect || check_wm_tree_prop(win, atom_win_type, {atom_dock, atom_desktop, atom_notification, atom_popup});
         if (mw.no_decor) { mw.opacity = 1.0f; mw.scale = 1.0f; }
         mw.rule_opacity = mw.no_decor ? 1.0f : get_window_rule_opacity(win);
-        mw.damage = xcb_generate_id(conn); xcb_damage_create(conn, mw.damage, win, XCB_DAMAGE_REPORT_LEVEL_NON_EMPTY);
+        mw.damage = xcb_generate_id(conn);
+        xcb_damage_create(conn, mw.damage, win, XCB_DAMAGE_REPORT_LEVEL_BOUNDING_BOX);
+        damage_to_win[mw.damage] = win;
+        if (mw.client_id != XCB_NONE && mw.client_id != win) {
+            mw.child_damage = xcb_generate_id(conn);
+            xcb_damage_create(conn, mw.child_damage, mw.client_id, XCB_DAMAGE_REPORT_LEVEL_BOUNDING_BOX);
+            damage_to_win[mw.child_damage] = win;
+        }
         uint32_t wm = XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
         xcb_change_window_attributes(conn, win, XCB_CW_EVENT_MASK, &wm);
-        bind_window_texture(mw); damage_to_win[mw.damage] = win; windows[win] = mw; stacking_order.push_back(win);
+        bind_window_texture(mw); windows[win] = mw; stacking_order.push_back(win);
         blur_dirty = true; redraw_frames = 1; free(attr); free(geom);
     }
 
     void remove_window(xcb_window_t win) {
         if (!windows.count(win)) return;
         if (windows[win].damage != XCB_NONE) { damage_to_win.erase(windows[win].damage); xcb_damage_destroy(conn, windows[win].damage); }
+        if (windows[win].child_damage != XCB_NONE) { damage_to_win.erase(windows[win].child_damage); xcb_damage_destroy(conn, windows[win].child_damage); }
         release_window_texture(windows[win]); windows.erase(win);
         stacking_order.erase(std::remove(stacking_order.begin(), stacking_order.end(), win), stacking_order.end());
         blur_dirty = true;
@@ -690,12 +764,20 @@ public:
         glUniform1i(u_no_decor, mw.no_decor); glUniform1i(u_use_blur, with_blur || (mw.rule_opacity < 0.99f));
         glUniform2f(u_wobble, mw.no_decor ? 0.0f : mw.wobble_x, mw.no_decor ? 0.0f : mw.wobble_y);
         glUniform1f(u_min_prog, mw.minimize_progress);
+        float tx = (mw.icon_x >= 0.0f) ? mw.icon_x : (screen->width_in_pixels * 0.5f);
+        float ty = (mw.icon_y >= 0.0f) ? mw.icon_y : (float)screen->height_in_pixels;
+        glUniform2f(u_dock_target, tx, ty);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, mw.texture); glUniform1i(u_win_tex, 0);
         glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, blur_tex[0]); glUniform1i(u_blur_tex, 1);
         glDrawArrays(GL_TRIANGLES, 0, mesh_vertex_count);
     }
 
     void render() {
+        static auto last_frame = std::chrono::steady_clock::now();
+        auto now = std::chrono::steady_clock::now();
+        float dt = was_idle ? 1.0f : std::clamp(std::chrono::duration<float>(now - last_frame).count() * 60.0f, 0.25f, 2.0f);
+        was_idle = false;
+        last_frame = now;
         int sw = screen->width_in_pixels, sh = screen->height_in_pixels;
         std::vector<xcb_window_t> to_delete;
         std::vector<xcb_window_t> overview_ids;
@@ -705,59 +787,80 @@ public:
         for (xcb_window_t id : stacking_order) {
             if (!windows.count(id)) continue;
             ManagedWindow& mw = windows[id];
-            if (!mw.no_decor && !mw.closing && !mw.minimizing) overview_ids.push_back(id);
+            if (!mw.no_decor && !mw.closing && !mw.minimizing && !mw.minimized_hidden) overview_ids.push_back(id);
             if (mw.has_alpha || mw.rule_opacity < 0.99f) needs_blur = true;
 
-            float target_dim = (mw.no_decor || is_frame_focused(mw) || expose_overview) ? 0.0f : cfg.inactive_dim;
-            mw.dim = (std::abs(target_dim - mw.dim) < 0.005f) ? target_dim : mw.dim + (target_dim - mw.dim) * 0.15f;
+            float target_dim = (mw.no_decor || is_frame_focused(mw) || expose_progress > 0.01f) ? 0.0f : cfg.inactive_dim;
+            float step = 1.0f - std::pow(0.78f, dt);
+            mw.dim = (std::abs(target_dim - mw.dim) < 0.005f) ? target_dim : mw.dim + (target_dim - mw.dim) * step;
 
+            if (mw.minimized_hidden) continue;
             if (mw.minimizing) {
-                mw.minimize_progress += cfg.magic_lamp_speed;
-                mw.opacity = 1.0f - std::pow(mw.minimize_progress, 2.5f);
-                if (mw.minimize_progress >= 1.0f) { to_delete.push_back(id); continue; }
+                mw.minimize_progress += cfg.magic_lamp_speed * dt;
+                mw.opacity = 1.0f - std::pow(std::min(1.0f, mw.minimize_progress), 3.0f);
+                if (mw.minimize_progress >= 1.0f) {
+                    mw.minimize_progress = 1.0f; mw.minimizing = false; mw.minimized_hidden = true;
+                    release_window_texture(mw); continue;
+                }
             } else if (!mw.closing) {
-                mw.opacity = (std::abs(1.0f - mw.opacity) < 0.015f) ? 1.0f : mw.opacity + (1.0f - mw.opacity) * 0.22f;
-                mw.scale = (std::abs(1.0f - mw.scale) < 0.005f) ? 1.0f : mw.scale + (1.0f - mw.scale) * 0.22f;
+                if (mw.minimize_progress > 0.001f) {
+                    mw.minimize_progress = std::max(0.0f, mw.minimize_progress - cfg.magic_lamp_speed * 1.15f * dt);
+                    mw.opacity = 1.0f - std::pow(mw.minimize_progress, 3.0f);
+                } else {
+                    float fstep = 1.0f - std::pow(1.0f - cfg.fade_speed, dt);
+                    mw.opacity = (std::abs(1.0f - mw.opacity) < 0.01f) ? 1.0f : mw.opacity + (1.0f - mw.opacity) * fstep;
+                    mw.scale = (std::abs(1.0f - mw.scale) < 0.002f) ? 1.0f : mw.scale + (1.0f - mw.scale) * fstep;
+                }
             } else {
-                mw.opacity -= 0.18f; mw.scale -= 0.03f;
+                mw.opacity -= cfg.fade_speed * 1.1f * dt;
+                mw.scale -= 0.012f * dt;
                 if (mw.opacity <= 0.01f) { to_delete.push_back(id); continue; }
             }
-            mw.vel_x = (mw.vel_x - mw.wobble_x * 0.28f) * 0.72f;
-            mw.vel_y = (mw.vel_y - mw.wobble_y * 0.28f) * 0.72f;
-            mw.wobble_x += mw.vel_x; mw.wobble_y += mw.vel_y;
+            float damp = std::pow(0.74f, dt);
+            mw.vel_x = (mw.vel_x - mw.wobble_x * 0.26f * dt) * damp;
+            mw.vel_y = (mw.vel_y - mw.wobble_y * 0.26f * dt) * damp;
+            mw.wobble_x += mw.vel_x * dt; mw.wobble_y += mw.vel_y * dt;
+            if ((mw.has_alpha || mw.rule_opacity < 0.99f) && (std::abs(mw.wobble_x) > 0.1f || std::abs(mw.wobble_y) > 0.1f || mw.closing || mw.minimizing)) blur_dirty = true;
         }
 
-        if (needs_blur) {
+        if (needs_blur && blur_dirty) { blur_dirty = false;
             glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo); glViewport(0, 0, sw, sh); draw_wallpaper();
             glUseProgram(shader_prog); glBindVertexArray(mesh_vao);
-            glUniform2f(glGetUniformLocation(shader_prog, "uScreenSize"), (float)sw, (float)sh);
+            glUniform2f(u_screen_size, (float)sw, (float)sh);
             for (xcb_window_t id : stacking_order) if (windows.count(id) && windows[id].texture && !windows[id].closing && !windows[id].minimizing) draw_window_pass(windows[id], false);
             run_kawase_blur();
         }
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0); glViewport(0, 0, sw, sh); draw_wallpaper();
         glUseProgram(shader_prog); glBindVertexArray(mesh_vao);
-        glUniform2f(glGetUniformLocation(shader_prog, "uScreenSize"), (float)sw, (float)sh);
-        if (expose_overview && !overview_ids.empty()) {
+        glUniform2f(u_screen_size, (float)sw, (float)sh);
+        float target_expo = expose_overview ? 1.0f : 0.0f;
+        expose_progress = (std::abs(target_expo - expose_progress) < 0.005f) ? target_expo : expose_progress + (target_expo - expose_progress) * (1.0f - std::pow(0.75f, dt));
+        if (expose_progress > 0.001f && !overview_ids.empty()) {
             int cols = std::ceil(std::sqrt((float)overview_ids.size()));
             int rows = std::ceil((float)overview_ids.size() / cols);
             float cw = (float)sw / cols, ch = (float)sh / rows;
             for (size_t i = 0; i < overview_ids.size(); ++i) {
                 ManagedWindow& mw = windows[overview_ids[i]];
-                float sc = std::min((cw * 0.8f) / mw.width, (ch * 0.8f) / mw.height);
-                float ox = (i % cols) * cw + (cw - mw.width) * 0.5f;
-                float oy = (i / cols) * ch + (ch - mw.height) * 0.5f;
-                float vis_w = mw.width * sc, vis_h = mw.height * sc;
+                float base_sc = std::min((cw * 0.8f) / mw.width, (ch * 0.8f) / mw.height);
+                float vis_w = mw.width * base_sc, vis_h = mw.height * base_sc;
                 float vis_x = (i % cols) * cw + (cw - vis_w) * 0.5f;
                 float vis_y = (i / cols) * ch + (ch - vis_h) * 0.5f;
+                bool hovered = (hover_x >= vis_x && hover_x <= vis_x + vis_w && hover_y >= vis_y && hover_y <= vis_y + vis_h);
+                mw.hover_scale += ((hovered ? 1.05f : 1.0f) - mw.hover_scale) * 0.25f;
+                float pad = mw.no_decor ? 0.0f : cfg.shadow_size;
+                auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
+                float ox = lerp(mw.x - pad, (i % cols) * cw + (cw - mw.width) * 0.5f, expose_progress);
+                float oy = lerp(mw.y - pad, (i / cols) * ch + (ch - mw.height) * 0.5f, expose_progress);
+                float cur_sc = lerp(mw.scale, base_sc * mw.hover_scale, expose_progress);
                 last_overview_slots.push_back({overview_ids[i], vis_x, vis_y, vis_w, vis_h});
-                draw_window_pass(mw, needs_blur, ox, oy, sc);
+                draw_window_pass(mw, needs_blur, ox, oy, cur_sc);
             }
         } else {
             for (xcb_window_t id : stacking_order) if (windows.count(id) && windows[id].texture) draw_window_pass(windows[id], needs_blur);
         }
         for (xcb_window_t id : to_delete) remove_window(id);
-        if (glXCopySubBufferMESA) glXCopySubBufferMESA(dpy, glx_overlay_win, 0, 0, sw, sh); else glXSwapBuffers(dpy, glx_overlay_win);
+        if (!cfg.vsync && glXCopySubBufferMESA) glXCopySubBufferMESA(dpy, glx_overlay_win, 0, 0, sw, sh); else glXSwapBuffers(dpy, glx_overlay_win);
         glFlush();
     }
     void run() {
@@ -767,8 +870,29 @@ public:
                 uint8_t type = event->response_type & ~0x80;
                 if (damage_event_base && type == damage_event_base + XCB_DAMAGE_NOTIFY) {
                     auto* e = reinterpret_cast<xcb_damage_notify_event_t*>(event);
-                    if (damage_to_win.count(e->damage)) dirty_windows.push_back(damage_to_win[e->damage]);
-                    redraw_frames = 1;
+                    if (damage_to_win.count(e->damage)) {
+                        xcb_window_t wid = damage_to_win[e->damage];
+                        if (windows.count(wid) && !windows[wid].minimized_hidden) {
+                            bool covered = false;
+                            for (auto it = stacking_order.rbegin(); it != stacking_order.rend(); ++it) {
+                                if (*it == wid) break;
+                                if (windows.count(*it) && windows[*it].is_fullscreen && !windows[*it].minimized_hidden) { covered = true; break; }
+                            }
+                            if (!covered) { dirty_windows.push_back(wid); redraw_frames = 1; }
+                            else xcb_damage_subtract(conn, e->damage, XCB_NONE, XCB_NONE);
+                        }
+                    }
+                } else if (type == XCB_ENTER_NOTIFY) {
+                    auto* e = reinterpret_cast<xcb_enter_notify_event_t*>(event);
+                    if (e->event == hot_corner_win) {
+                        expose_overview = !expose_overview;
+                        redraw_frames = 4;
+                        set_overlay_passthrough(!expose_overview);
+                    }
+                } else if (type == XCB_MOTION_NOTIFY && expose_overview) {
+                    auto* e = reinterpret_cast<xcb_motion_notify_event_t*>(event);
+                    hover_x = e->event_x; hover_y = e->event_y;
+                    redraw_frames = 12;
                 } else if (type == XCB_KEY_PRESS) {
                     auto* ke = reinterpret_cast<xcb_key_press_event_t*>(event);
                     if ((ke->detail == cached_f9 || (expose_overview && ke->detail == cached_esc)) && (ke->time - last_key_time > 180)) {
@@ -785,17 +909,50 @@ public:
                         }
                     }
                     expose_overview = false;
-                    redraw_frames = 2;
+                    hover_x = -1; hover_y = -1;
+                    redraw_frames = 1;
                     set_overlay_passthrough(true);
-                } else if (type == XCB_MAP_NOTIFY) add_window(reinterpret_cast<xcb_map_notify_event_t*>(event)->window, true);
+                } else if (type == XCB_MAP_NOTIFY) {
+                    add_window(reinterpret_cast<xcb_map_notify_event_t*>(event)->window, true);
+                    if (hot_corner_win != XCB_NONE) { uint32_t top = XCB_STACK_MODE_ABOVE; xcb_configure_window(conn, hot_corner_win, XCB_CONFIG_WINDOW_STACK_MODE, &top); }
+                }
                 else if (type == XCB_UNMAP_NOTIFY) {
                     auto* e = reinterpret_cast<xcb_unmap_notify_event_t*>(event);
-                    if (windows.count(e->window)) { if (is_window_minimized(e->window)) windows[e->window].minimizing = true; else windows[e->window].closing = true; blur_dirty = true; redraw_frames = 1; }
-                } else if (type == XCB_DESTROY_NOTIFY) { remove_window(reinterpret_cast<xcb_destroy_notify_event_t*>(event)->window); redraw_frames = 1; }
-                else if (type == XCB_REPARENT_NOTIFY) { if (reinterpret_cast<xcb_reparent_notify_event_t*>(event)->parent != screen->root) remove_window(reinterpret_cast<xcb_reparent_notify_event_t*>(event)->window); }
+                    if (windows.count(e->window) && !windows[e->window].minimized_hidden) {
+                        update_icon_geometry(windows[e->window]);
+                        if (is_window_minimized(e->window)) windows[e->window].minimizing = true;
+                        else windows[e->window].closing = true;
+                        blur_dirty = true; redraw_frames = 1;
+                    }
+                } else if (type == XCB_DESTROY_NOTIFY) {
+                    xcb_window_t dw = reinterpret_cast<xcb_destroy_notify_event_t*>(event)->window;
+                    xcb_window_t target_frame = windows.count(dw) ? dw : XCB_NONE;
+                    if (target_frame == XCB_NONE) {
+                        for (const auto& kv : windows) if (kv.second.client_id == dw) { target_frame = kv.first; break; }
+                    }
+                    if (target_frame != XCB_NONE) {
+                        if (windows[target_frame].no_decor || windows[target_frame].minimized_hidden) remove_window(target_frame);
+                        else { windows[target_frame].closing = true; windows[target_frame].minimizing = false; blur_dirty = true; redraw_frames = 1; }
+                    }
+                }
+                else if (type == XCB_REPARENT_NOTIFY) {
+                    auto* re = reinterpret_cast<xcb_reparent_notify_event_t*>(event);
+                    if (re->parent != screen->root && windows.count(re->window) && !windows[re->window].closing) remove_window(re->window);
+                }
                 else if (type == XCB_PROPERTY_NOTIFY) {
                     xcb_atom_t a = reinterpret_cast<xcb_property_notify_event_t*>(event)->atom;
-                    if (a == atom_root_pmap) { update_wallpaper(); redraw_frames = 1; } else if (a == atom_active_win) { update_active_window(); redraw_frames = 1; }
+                    auto* pe = reinterpret_cast<xcb_property_notify_event_t*>(event);
+                    if ((a == atom_wm_state || a == atom_icccm_state) && windows.count(pe->window)) {
+                        if (windows[pe->window].closing && is_window_minimized(pe->window)) {
+                            windows[pe->window].closing = false; windows[pe->window].minimizing = true;
+                        }
+                    }
+                    if (a == atom_wm_state && windows.count(pe->window)) {
+                        ManagedWindow& mw = windows[pe->window];
+                        mw.is_fullscreen = check_wm_tree_prop(pe->window, atom_wm_state, {atom_state_fullscreen});
+                        mw.no_decor = mw.is_fullscreen || check_wm_tree_prop(pe->window, atom_win_type, {atom_dock, atom_desktop, atom_notification, atom_popup});
+                        redraw_frames = 1;
+                    } else if (a == atom_root_pmap) { update_wallpaper(); redraw_frames = 1; } else if (a == atom_active_win) { update_active_window(); redraw_frames = 1; }
                 } else if (type == XCB_CONFIGURE_NOTIFY) {
                     auto* e = reinterpret_cast<xcb_configure_notify_event_t*>(event);
                     if (windows.count(e->window)) {
@@ -806,22 +963,24 @@ public:
                             mw.wobble_x = std::clamp(mw.wobble_x - dx * cfg.wobble_strength, -28.0f, 28.0f);
                             mw.wobble_y = std::clamp(mw.wobble_y - dy * cfg.wobble_strength, -28.0f, 28.0f);
                         }
+                        if (mw.x != e->x || mw.y != e->y) blur_dirty = true;
                         mw.x = e->x; mw.y = e->y; mw.width = e->width; mw.height = e->height;
                         if (resized) { bind_window_texture(mw); blur_dirty = true; }
                         if (e->above_sibling != XCB_NONE) {
                             stacking_order.erase(std::remove(stacking_order.begin(), stacking_order.end(), e->window), stacking_order.end());
                             auto it = std::find(stacking_order.begin(), stacking_order.end(), e->above_sibling);
                             if (it != stacking_order.end()) stacking_order.insert(it + 1, e->window); else stacking_order.push_back(e->window);
+                            if (hot_corner_win != XCB_NONE) { uint32_t top = XCB_STACK_MODE_ABOVE; xcb_configure_window(conn, hot_corner_win, XCB_CONFIG_WINDOW_STACK_MODE, &top); }
                         }
                     }
                 }
                 free(event);
             }
-            bool animating = false;
+            bool animating = (std::abs((expose_overview ? 1.0f : 0.0f) - expose_progress) > 0.005f);
             for (const auto& kv : windows) {
                 const auto& w = kv.second;
                 float tdim = (w.no_decor || (cached_focused_frame == XCB_NONE || kv.first == cached_focused_frame) || expose_overview) ? 0.0f : cfg.inactive_dim;
-                if (w.closing || w.minimizing || w.opacity < 0.99f || std::abs(w.dim - tdim) > 0.005f || std::abs(w.wobble_x) > 0.05f || std::abs(w.wobble_y) > 0.05f) { animating = true; break; }
+                if (!w.minimized_hidden && (w.closing || w.minimizing || w.minimize_progress > 0.001f || w.opacity < 0.99f || std::abs(w.dim - tdim) > 0.005f || std::abs(w.wobble_x) > 0.05f || std::abs(w.wobble_y) > 0.05f || (!expose_overview && w.hover_scale > 1.002f))) { animating = true; break; }
             }
             if (!dirty_windows.empty()) {
                 std::sort(dirty_windows.begin(), dirty_windows.end()); dirty_windows.erase(std::unique(dirty_windows.begin(), dirty_windows.end()), dirty_windows.end());
@@ -829,10 +988,29 @@ public:
                 dirty_windows.clear();
             }
             xcb_flush(conn);
-            if (redraw_frames > 0 || animating) { render(); if (redraw_frames > 0) redraw_frames--; }
-            else { struct pollfd pfd = { xcb_get_file_descriptor(conn), POLLIN, 0 }; poll(&pfd, 1, 16); }
+            if (redraw_frames > 0 || animating) {
+                render();
+                if (redraw_frames > 0) redraw_frames--;
+            } else {
+                was_idle = true;
+                struct pollfd fds[2] = {
+                    { xcb_get_file_descriptor(conn), POLLIN, 0 },
+                    { inotify_fd, POLLIN, 0 }
+                };
+                poll(fds, (inotify_fd >= 0) ? 2 : 1, -1);
+            }
         }
+    }
+public:
+    void cleanup() {
+        if (!conn) return;
+        for (auto& kv : windows) release_window_texture(kv.second);
+        if (hot_corner_win != XCB_NONE) xcb_destroy_window(conn, hot_corner_win);
+        if (owner_win != XCB_NONE) xcb_destroy_window(conn, owner_win);
+        xcb_composite_unredirect_subwindows(conn, screen->root, XCB_COMPOSITE_REDIRECT_MANUAL);
+        xcb_composite_release_overlay_window(conn, screen->root);
+        xcb_flush(conn);
     }
 };
 void handle_sig(int) { g_running = 0; }
-int main() { std::signal(SIGINT, handle_sig); std::signal(SIGTERM, handle_sig); Compositor comp; if (!comp.init()) return 1; comp.run(); return 0; }
+int main() { std::signal(SIGINT, handle_sig); std::signal(SIGTERM, handle_sig); Compositor comp; if (!comp.init()) return 1; comp.run(); comp.cleanup(); return 0; }
