@@ -374,6 +374,7 @@ private:
     int snap_preview = 0;
     Cursor cur_arrow = 0, cur_move = 0, cur_se = 0, cur_h = 0, cur_v = 0;
     bool replace_wm = false;
+    bool compositor_only = false;
     bool alt_tab_active = false;
     size_t alt_tab_idx = 0;
     float alt_tab_smooth_idx = 0.0f;
@@ -956,6 +957,8 @@ private:
     }
 
     void wm_update_client_list() {
+        if (compositor_only) return;
+        if (compositor_only) return;
         std::vector<xcb_window_t> list;
         for (xcb_window_t id : stacking_order) if (windows.count(id) && !windows[id].override_redirect) list.push_back(id);
         xcb_change_property(conn, XCB_PROP_MODE_REPLACE, screen->root, atom_client_list, XCB_ATOM_WINDOW, 32, list.size(), list.data());
@@ -1030,8 +1033,9 @@ private:
         } else { glClearColor(0.11f, 0.14f, 0.19f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); }
     }
 public:
-    bool init(bool replace = false) {
+    bool init(bool replace = false, bool comp_only = false) {
         replace_wm = replace;
+        compositor_only = comp_only;
         load_config(true); init_config_watcher();
         dpy = XOpenDisplay(nullptr); if (!dpy) return false;
         XSetErrorHandler([](Display*, XErrorEvent*) -> int { return 0; });
@@ -1057,7 +1061,7 @@ public:
         atom_wm_delete = get_atom("WM_DELETE_WINDOW"); atom_net_wm_name = get_atom("_NET_WM_NAME");
         atom_utf8 = get_atom("UTF8_STRING"); atom_client_list = get_atom("_NET_CLIENT_LIST");
         atom_supporting_wm = get_atom("_NET_SUPPORTING_WM_CHECK"); atom_supported = get_atom("_NET_SUPPORTED");
-        atom_close_win = get_atom("_NET_CLOSE_WINDOW"); atom_wm_change_state = atom_wm_change_state;
+        atom_close_win = get_atom("_NET_CLOSE_WINDOW"); atom_wm_change_state = get_atom("WM_CHANGE_STATE");
         atom_strut = get_atom("_NET_WM_STRUT"); atom_strut_partial = get_atom("_NET_WM_STRUT_PARTIAL");
 
         owner_win = xcb_generate_id(conn);
@@ -1065,28 +1069,32 @@ public:
         int scr_num = DefaultScreen(dpy);
         atom_wm_sn = get_atom(("WM_S" + std::to_string(scr_num)).c_str());
         atom_cm_sn = get_atom(("_NET_WM_CM_S" + std::to_string(scr_num)).c_str());
+        xcb_atom_t atom_manager = get_atom("MANAGER");
         auto claim_sel = [&](xcb_atom_t sel) -> bool {
             auto* r = xcb_get_selection_owner_reply(conn, xcb_get_selection_owner(conn, sel), nullptr);
             xcb_window_t prev = r ? r->owner : (xcb_window_t)XCB_NONE; free(r);
-            if (prev != XCB_NONE && !replace_wm) return false;
+            if (prev != XCB_NONE && prev != owner_win && !replace_wm) return false;
             xcb_set_selection_owner(conn, owner_win, sel, XCB_CURRENT_TIME);
             xcb_flush(conn);
-            if (prev != XCB_NONE) {
+            if (prev != XCB_NONE && prev != owner_win) {
                 xcb_client_message_event_t cm{}; cm.response_type = XCB_CLIENT_MESSAGE; cm.format = 32;
-                cm.window = screen->root; cm.type = get_atom("MANAGER");
+                cm.window = screen->root; cm.type = atom_manager;
                 cm.data.data32[0] = XCB_CURRENT_TIME; cm.data.data32[1] = sel; cm.data.data32[2] = owner_win;
                 xcb_send_event(conn, 0, screen->root, XCB_EVENT_MASK_STRUCTURE_NOTIFY, (const char*)&cm);
                 xcb_flush(conn);
                 for (int i = 0; i < 40; ++i) {
                     auto* chk = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, prev), nullptr);
-                    if (!chk) break;
+                    auto* own = xcb_get_selection_owner_reply(conn, xcb_get_selection_owner(conn, sel), nullptr);
+                    xcb_window_t cur_owner = own ? own->owner : (xcb_window_t)XCB_NONE;
+                    free(own);
+                    if (!chk || cur_owner == owner_win) { free(chk); break; }
                     free(chk); usleep(50000);
                 }
             }
             return true;
         };
-        if (!claim_sel(atom_wm_sn)) { std::cerr << "WM already running. Use --replace to take over.\n"; return false; }
-        claim_sel(atom_cm_sn);
+        if (!compositor_only && !claim_sel(atom_wm_sn)) { std::cerr << "WM already running. Use --replace or -c.\n"; return false; }
+        if (!claim_sel(atom_cm_sn)) { std::cerr << "Compositor already running. Use --replace.\n"; return false; }
         xcb_composite_redirect_subwindows(conn, screen->root, XCB_COMPOSITE_REDIRECT_MANUAL);
         auto* ov = xcb_composite_get_overlay_window_reply(conn, xcb_composite_get_overlay_window(conn, screen->root), nullptr);
         if (!ov) return false;
@@ -1101,28 +1109,31 @@ public:
         xcb_map_window(conn, hot_corner_win);
         raise_hot_corner();
 
-        uint32_t mask = XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
+        uint32_t mask = (compositor_only ? 0u : (uint32_t)XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT) | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
         auto rc_cookie = xcb_change_window_attributes_checked(conn, screen->root, XCB_CW_EVENT_MASK, &mask);
         xcb_generic_error_t* wm_err = xcb_request_check(conn, rc_cookie);
         if (wm_err) { std::cerr << "Another window manager is already running!\n"; free(wm_err); return false; }
-        xcb_atom_t sup[] = {atom_supported, atom_supporting_wm, atom_active_win, atom_client_list, atom_wm_state, atom_max_h, atom_max_v, atom_state_fullscreen, atom_state_hidden, atom_close_win, atom_net_wm_name};
-        xcb_change_property(conn, XCB_PROP_MODE_REPLACE, screen->root, atom_supported, XCB_ATOM_ATOM, 32, 11, sup);
-        xcb_change_property(conn, XCB_PROP_MODE_REPLACE, screen->root, atom_supporting_wm, XCB_ATOM_WINDOW, 32, 1, &owner_win);
-        xcb_change_property(conn, XCB_PROP_MODE_REPLACE, owner_win, atom_supporting_wm, XCB_ATOM_WINDOW, 32, 1, &owner_win);
-        xcb_change_property(conn, XCB_PROP_MODE_REPLACE, owner_win, atom_net_wm_name, atom_utf8, 8, 9, "OxygenKWM");
-
         cached_f9 = XKeysymToKeycode(dpy, XK_F9); cached_esc = XKeysymToKeycode(dpy, XK_Escape); cached_tab = XKeysymToKeycode(dpy, XK_Tab); cached_alt_l = XKeysymToKeycode(dpy, XK_Alt_L); cached_alt_r = XKeysymToKeycode(dpy, XK_Alt_R); cached_f4 = XKeysymToKeycode(dpy, XK_F4); cached_ret = XKeysymToKeycode(dpy, XK_Return);
-        xcb_keycode_t kc_tab = XKeysymToKeycode(dpy, XK_Tab), kc_f4 = XKeysymToKeycode(dpy, XK_F4), kc_ret = XKeysymToKeycode(dpy, XK_Return);
-        for (uint16_t m : std::initializer_list<uint16_t>{0, XCB_MOD_MASK_2, XCB_MOD_MASK_LOCK, XCB_MOD_MASK_2 | XCB_MOD_MASK_LOCK}) {
-            if (cached_f9) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_4 | m, cached_f9, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-            if (kc_ret) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_4 | m, kc_ret, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-            if (kc_tab) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, kc_tab, XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC);
-            if (kc_f4) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, kc_f4, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-            xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION, XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 1, m);
-            xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 1, XCB_MOD_MASK_1 | m);
-            xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 3, XCB_MOD_MASK_1 | m);
-        }
-        cur_arrow = XCreateFontCursor(dpy, XC_left_ptr);
+        if (compositor_only && cached_f9) {
+            for (uint16_t m : std::initializer_list<uint16_t>{0, XCB_MOD_MASK_2, XCB_MOD_MASK_LOCK, XCB_MOD_MASK_2 | XCB_MOD_MASK_LOCK})
+                xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_4 | m, cached_f9, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+        } else {
+        xcb_atom_t sup[] = {atom_supported, atom_supporting_wm, atom_active_win, atom_client_list, atom_wm_state, atom_max_h, atom_max_v, atom_state_fullscreen, atom_state_hidden, atom_close_win, atom_net_wm_name};
+            xcb_change_property(conn, XCB_PROP_MODE_REPLACE, screen->root, atom_supported, XCB_ATOM_ATOM, 32, 11, sup);
+            xcb_change_property(conn, XCB_PROP_MODE_REPLACE, screen->root, atom_supporting_wm, XCB_ATOM_WINDOW, 32, 1, &owner_win);
+            xcb_change_property(conn, XCB_PROP_MODE_REPLACE, owner_win, atom_supporting_wm, XCB_ATOM_WINDOW, 32, 1, &owner_win);
+            xcb_change_property(conn, XCB_PROP_MODE_REPLACE, owner_win, atom_net_wm_name, atom_utf8, 8, 9, "OxygenKWM");
+            xcb_keycode_t kc_tab = XKeysymToKeycode(dpy, XK_Tab), kc_f4 = XKeysymToKeycode(dpy, XK_F4), kc_ret = XKeysymToKeycode(dpy, XK_Return);
+            for (uint16_t m : std::initializer_list<uint16_t>{0, XCB_MOD_MASK_2, XCB_MOD_MASK_LOCK, XCB_MOD_MASK_2 | XCB_MOD_MASK_LOCK}) {
+                if (cached_f9) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_4 | m, cached_f9, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+                if (kc_ret) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_4 | m, kc_ret, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+                if (kc_tab) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, kc_tab, XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC);
+                if (kc_f4) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, kc_f4, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+                xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION, XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 1, m);
+                xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 1, XCB_MOD_MASK_1 | m);
+                xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 3, XCB_MOD_MASK_1 | m);
+            }
+                cur_arrow = XCreateFontCursor(dpy, XC_left_ptr);
         cur_move = XCreateFontCursor(dpy, XC_fleur);
         cur_se = XCreateFontCursor(dpy, XC_bottom_right_corner);
         cur_h = XCreateFontCursor(dpy, XC_sb_h_double_arrow);
@@ -1217,7 +1228,7 @@ public:
         mw.override_redirect = attr->override_redirect;
         mw.is_maximized = check_wm_tree_prop(win, atom_wm_state, {atom_max_h, atom_max_v});
         mw.is_fullscreen = check_wm_tree_prop(win, atom_wm_state, {atom_state_fullscreen});
-        mw.no_decor = mw.is_fullscreen || mw.override_redirect || check_wm_tree_prop(win, atom_win_type, {atom_dock, atom_desktop, atom_notification, atom_popup});
+        mw.no_decor = compositor_only || mw.is_fullscreen || mw.override_redirect || check_wm_tree_prop(win, atom_win_type, {atom_dock, atom_desktop, atom_notification, atom_popup});
         int th = mw.no_decor ? 0 : (int)titlebar_h();
         mw.width = geom->width; mw.height = geom->height + th;
         if (!mw.no_decor && geom->x == 0 && geom->y == 0 && !monitors.empty()) {
@@ -1268,7 +1279,7 @@ public:
         release_window_texture(windows[win]); windows.erase(win);
         stacking_order.erase(std::remove(stacking_order.begin(), stacking_order.end(), win), stacking_order.end());
         wm_update_client_list();
-        if (active_client == win) {
+        if (!compositor_only && active_client == win) {
             active_client = XCB_NONE;
             xcb_window_t next_f = XCB_NONE;
             for (auto it = stacking_order.rbegin(); it != stacking_order.rend(); ++it)
@@ -1508,7 +1519,7 @@ public:
                     redraw_frames = 12;
                 } else if (type == XCB_SELECTION_CLEAR) {
                     auto* se = reinterpret_cast<xcb_selection_clear_event_t*>(event);
-                    if (se->selection == atom_wm_sn || se->selection == atom_cm_sn) g_running = 0;
+                    if ((!compositor_only && se->selection == atom_wm_sn) || se->selection == atom_cm_sn) g_running = 0;
                 } else if (type == XCB_KEY_RELEASE && alt_tab_active) {
                     auto* ke = reinterpret_cast<xcb_key_release_event_t*>(event);
                     if (ke->detail == cached_alt_l || ke->detail == cached_alt_r || !(ke->state & XCB_MOD_MASK_1)) {
@@ -1714,7 +1725,7 @@ public:
                             ManagedWindow& mw = windows[cm->window];
                             uint32_t act = cm->data.data32[0];
                             mw.is_fullscreen = (act == 2) ? !mw.is_fullscreen : (act == 1);
-                            mw.no_decor = mw.is_fullscreen || mw.override_redirect;
+                            mw.no_decor = compositor_only || mw.is_fullscreen || mw.override_redirect;
                             xcb_change_property(conn, XCB_PROP_MODE_REPLACE, mw.id, atom_wm_state, XCB_ATOM_ATOM, 32, mw.is_fullscreen ? 1 : 0, &atom_state_fullscreen);
                             if (mw.is_fullscreen) {
                                 mw.saved_x = mw.x; mw.saved_y = mw.y; mw.saved_w = mw.width; mw.saved_h = mw.height;
@@ -1734,7 +1745,7 @@ public:
                 } else if (type == XCB_MAP_NOTIFY) {
                     xcb_window_t w = reinterpret_cast<xcb_map_notify_event_t*>(event)->window;
                     add_window(w, true);
-                    if (windows.count(w) && !windows[w].no_decor) focus_window(w);
+                    if (!compositor_only && windows.count(w) && !windows[w].no_decor) focus_window(w);
                     wm_update_client_list(); raise_hot_corner();
                 }
                 else if (type == XCB_UNMAP_NOTIFY) {
@@ -1782,7 +1793,7 @@ public:
                             mw.opacity = 0.35f;
                             mw.scale = now_max ? 0.97f : 1.02f;
                         }
-                        mw.no_decor = mw.is_fullscreen || mw.override_redirect || check_wm_tree_prop(pe->window, atom_win_type, {atom_dock, atom_desktop, atom_notification, atom_popup});
+                        mw.no_decor = compositor_only || mw.is_fullscreen || mw.override_redirect || check_wm_tree_prop(pe->window, atom_win_type, {atom_dock, atom_desktop, atom_notification, atom_popup});
                         redraw_frames = 1;
                     } else if (a == atom_root_pmap) { update_wallpaper(); redraw_frames = 1; } else if (a == atom_active_win) { update_active_window(); redraw_frames = 1; }
                 } else if (type == XCB_CONFIGURE_NOTIFY) {
@@ -1907,17 +1918,14 @@ public:
     }
 };
 void handle_sig(int sig) {
-    if (sig == SIGSEGV || sig == SIGABRT) {
-        if (g_comp_ptr) g_comp_ptr->cleanup();
-        _exit(128 + sig);
-    }
+    if (sig == SIGSEGV || sig == SIGABRT) _exit(128 + sig);
     g_running = 0;
 }
 int main(int argc, char** argv) {
-    bool replace = false;
-    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--replace") replace = true;
+    bool replace = false, comp_only = false;
+    for (int i = 1; i < argc; ++i) { std::string a = argv[i]; if (a == "--replace") replace = true; else if (a == "-c") comp_only = true; }
     std::signal(SIGINT, handle_sig); std::signal(SIGTERM, handle_sig);
     std::signal(SIGSEGV, handle_sig); std::signal(SIGABRT, handle_sig); std::signal(SIGCHLD, SIG_IGN);
-    Compositor comp; g_comp_ptr = &comp; if (!comp.init(replace)) { comp.cleanup(); return 1; }
+    Compositor comp; g_comp_ptr = &comp; if (!comp.init(replace, comp_only)) { comp.cleanup(); return 1; }
     comp.run(); comp.cleanup(); return 0;
 }
