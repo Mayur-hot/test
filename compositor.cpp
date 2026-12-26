@@ -1908,7 +1908,7 @@ private:
                 bind_window_texture(windows[frame]);
             }
             xcb_window_t lowest_dock = XCB_NONE;
-            if (!windows[frame].keep_above) {
+            if (!windows[frame].keep_above && !windows[frame].is_fullscreen) {
                 for (xcb_window_t w : stacking_order) {
                     if (w != frame && windows.count(w) && check_wm_tree_prop(w, atom_win_type, {atom_dock})) {
                         lowest_dock = w;
@@ -1954,10 +1954,16 @@ private:
             else if (lyr == 3) overlays.push_back(w);
             else normals.push_back(w);
         }
+        bool has_fs = false;
+        for (xcb_window_t w : normals) {
+            const auto& mw = windows[w];
+            if (mw.is_fullscreen && !mw.minimized_hidden && !mw.closing && (mw.workspace == current_workspace || mw.sticky)) { has_fs = true; break; }
+        }
         stacking_order.clear();
         stacking_order.insert(stacking_order.end(), desks.begin(), desks.end());
+        if (has_fs) stacking_order.insert(stacking_order.end(), docks.begin(), docks.end());
         stacking_order.insert(stacking_order.end(), normals.begin(), normals.end());
-        stacking_order.insert(stacking_order.end(), docks.begin(), docks.end());
+        if (!has_fs) stacking_order.insert(stacking_order.end(), docks.begin(), docks.end());
         stacking_order.insert(stacking_order.end(), overlays.begin(), overlays.end());
 
         for (xcb_window_t w : desks) {
@@ -1970,12 +1976,11 @@ private:
         configured_desks.erase(std::remove_if(configured_desks.begin(), configured_desks.end(),
             [&](xcb_window_t w) { return !windows.count(w); }), configured_desks.end());
 
-        std::vector<xcb_window_t> top_layers = docks;
+        std::vector<xcb_window_t> top_layers = has_fs ? std::vector<xcb_window_t>{} : docks;
         top_layers.insert(top_layers.end(), overlays.begin(), overlays.end());
         if (top_layers != last_top_layers) {
             last_top_layers = top_layers;
-            for (xcb_window_t w : docks) { uint32_t m = XCB_STACK_MODE_ABOVE; xcb_configure_window(conn, w, XCB_CONFIG_WINDOW_STACK_MODE, &m); }
-            for (xcb_window_t w : overlays) { uint32_t m = XCB_STACK_MODE_ABOVE; xcb_configure_window(conn, w, XCB_CONFIG_WINDOW_STACK_MODE, &m); }
+            for (xcb_window_t w : top_layers) { uint32_t m = XCB_STACK_MODE_ABOVE; xcb_configure_window(conn, w, XCB_CONFIG_WINDOW_STACK_MODE, &m); }
         }
         for (const auto& kv : windows) {
             if (kv.second.decor_win != XCB_NONE) {
