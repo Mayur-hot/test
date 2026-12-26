@@ -32,7 +32,7 @@
   * Uses `GL_SCISSOR_TEST` + `glXCopySubBufferMESA` for partial screen updates when full-screen animations are inactive.
 * **Hardware Fullscreen Unredirection, `Alt+Enter` Toggle & Game Resolution Adaptation (`wm_toggle_fullscreen` / `update_fullscreen_unredirect` / `handle_screen_resize`)**:
   * Supports `Super+F` and `Alt+Return` (`Alt+Enter`) fullscreen toggling with synthetic `ConfigureNotify` events, texture rebinding, and decoration proxy teardown so SDL2/OpenGL games resize immediately.
-  * Unredirects opaque, non-CSD fullscreen and monitor-covering borderless windows on the active workspace for zero-overhead gaming/video playback, automatically re-redirecting when popups, menus, `Alt+Tab`, or Exposé overview open.
+  * Unredirects fullscreen and monitor-covering borderless windows (including SDL2/Motif and ARGB game windows) on the active workspace and short-circuits all OpenGL rendering passes while unredirected (`0%` compositor GPU overhead), automatically re-redirecting when popups, menus, `Alt+Tab`, or Exposé overview open.
   * Adapts fullscreen game geometries and unredirect bounding shapes dynamically across `XRandR` resolution switches and fullscreen `ConfigureRequest` mode changes.
 
 ### 3. Multi-Monitor, Workspaces & EWMH Features
