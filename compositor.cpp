@@ -3588,7 +3588,7 @@ private:
                             if (tracked) windows[e->window].x = e->x;
                         }
                         if (e->value_mask & XCB_CONFIG_WINDOW_Y) {
-                            bool is_sp = (tracked && windows[e->window].is_special_type);
+                            bool is_sp = (tracked && windows[e->window].is_special_type) || check_wm_tree_prop(e->window, atom_win_type, {atom_dock, atom_desktop, atom_popup, atom_utility});
                             int ny = is_sp ? (int)e->y : std::max(0, (int)e->y);
                             if (is_sp) th = 0;
                             if (tracked && th > 0 && ny == windows[e->window].y + th) ny = windows[e->window].y;
@@ -3957,7 +3957,7 @@ private:
                 if (mw.is_special_type) continue;
                 uint32_t norm_st[2] = {1, XCB_NONE};
                 xcb_change_property(conn, XCB_PROP_MODE_REPLACE, id, atom_icccm_state, atom_icccm_state, 32, 2, norm_st);
-                if (mw.minimized_hidden || mw.minimizing) {
+                if (mw.minimized_hidden || mw.minimizing || mw.is_maximized) {
                     xcb_delete_property(conn, id, atom_wm_state);
                     mw.minimized_hidden = false;
                     mw.minimizing = false;
