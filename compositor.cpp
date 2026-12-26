@@ -646,7 +646,7 @@ private:
     }
     bool is_software_gl = false;
     bool was_idle = true;
-    int redraw_frames = std::max(redraw_frames, 2);
+    int redraw_frames = std::max(redraw_frames, 1);
     int damage_event_base = 0;
     int inotify_fd = -1;
     uint16_t super_mask = XCB_MOD_MASK_4;
@@ -1010,6 +1010,14 @@ private:
             int th = mw.no_decor ? 0 : (int)titlebar_h();
             if (mw.is_maximized || mw.is_fullscreen) {
                 mw.x = m.x; mw.y = m.y; mw.width = m.w; mw.height = m.h;
+                if (mw.is_fullscreen) {
+                    uint32_t fv[4] = {(uint32_t)m.x, (uint32_t)m.y, (uint32_t)m.w, (uint32_t)m.h};
+                    xcb_configure_window(conn, mw.id, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, fv);
+                    xcb_configure_notify_event_t fcn{};
+                    fcn.response_type = XCB_CONFIGURE_NOTIFY; fcn.event = mw.id; fcn.window = mw.id;
+                    fcn.x = m.x; fcn.y = m.y; fcn.width = m.w; fcn.height = m.h;
+                    xcb_send_event(conn, 0, mw.id, XCB_EVENT_MASK_STRUCTURE_NOTIFY, (const char*)&fcn);
+                }
             } else {
                 mw.width = std::min<uint16_t>(mw.width, std::max<int>(200, m.w - 16));
                 mw.height = std::min<uint16_t>(mw.height, std::max<int>(140, m.h - 16));
@@ -1023,6 +1031,7 @@ private:
             if (!mw.no_decor) { mw.title_text.clear(); update_window_title(mw); }
         }
         update_wallpaper();
+        last_shape_unredir = (xcb_window_t)-1;
         full_redraw = true; blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 4);
     }
 
@@ -1196,7 +1205,6 @@ private:
                                     GLX_TEXTURE_FORMAT_EXT, mw.has_alpha ? GLX_TEXTURE_FORMAT_RGBA_EXT : GLX_TEXTURE_FORMAT_RGB_EXT, None };
             if (!chosen_cfg) { xcb_free_pixmap(conn, mw.pixmap); mw.pixmap = XCB_NONE; return; }
             mw.glx_pixmap = glXCreatePixmap(dpy, chosen_cfg, mw.pixmap, attribs);
-            XSync(dpy, False);
             if (!mw.glx_pixmap) {
                 mw.use_ximage_fallback = true;
                 xcb_free_pixmap(conn, mw.pixmap); mw.pixmap = XCB_NONE;
@@ -1208,7 +1216,6 @@ private:
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             while (glGetError() != GL_NO_ERROR) {}
             glXBindTexImageEXT(dpy, mw.glx_pixmap, GLX_FRONT_LEFT_EXT, nullptr);
-            XSync(dpy, False);
             bool force_ximg = (std::getenv("LIBGL_ALWAYS_SOFTWARE") != nullptr);
             if (force_ximg || glGetError() != GL_NO_ERROR) {
                 mw.use_ximage_fallback = true;
@@ -1239,7 +1246,9 @@ private:
                     if (!windows.count(*it)) continue;
                     const ManagedWindow& mw = windows[*it];
                     if (mw.minimized_hidden || mw.closing || mw.minimizing || (mw.workspace != current_workspace && !mw.sticky)) continue;
-                    if (mw.is_fullscreen && !mw.is_special_type && !mw.has_csd && !mw.has_alpha && mw.rule_opacity >= 0.99f) target = mw.id;
+                    MonitorRect wm_mon = get_window_monitor(mw, false);
+                    bool covers_mon = (!mw.is_special_type && mw.no_decor && mw.x <= wm_mon.x && mw.y <= wm_mon.y && mw.width >= wm_mon.w && mw.height >= wm_mon.h);
+                    if ((mw.is_fullscreen || covers_mon) && !mw.is_special_type && !mw.has_csd && !mw.has_alpha && mw.rule_opacity >= 0.99f) target = mw.id;
                     break;
                 }
             }
@@ -1319,12 +1328,12 @@ private:
                 int new_btn = 0;
                 if (!w.no_decor && ly >= 0 && ly < (int)titlebar_h() && lx >= w.width - btn_zone && lx <= w.width - btn_pad)
                     new_btn = std::clamp((w.width - lx - btn_pad) / btn_step + 1, 1, 3);
-                if (w.hover_btn != new_btn) { w.hover_btn = new_btn; redraw_frames = std::max(redraw_frames, 2); }
+                if (w.hover_btn != new_btn) { w.hover_btn = new_btn; redraw_frames = std::max(redraw_frames, 1); }
                 break;
             }
         }
         apply_border_cursor(cur_win, want_cur);
-        for (auto& kv : windows) if (kv.first != hov_win && kv.second.hover_btn != 0) { kv.second.hover_btn = 0; redraw_frames = std::max(redraw_frames, 2); }
+        for (auto& kv : windows) if (kv.first != hov_win && kv.second.hover_btn != 0) { kv.second.hover_btn = 0; redraw_frames = std::max(redraw_frames, 1); }
     }
 
     void raise_hot_corner() {
@@ -1591,7 +1600,7 @@ private:
                 if (glXSwapIntervalEXT && cfg.vsync != prev_vsync) glXSwapIntervalEXT(dpy, glx_overlay_win, cfg.vsync);
                 if (hot_corner_win != XCB_NONE) { if (cfg.hot_corner) { xcb_map_window(conn, hot_corner_win); raise_hot_corner(); } else xcb_unmap_window(conn, hot_corner_win); }
                 blur_dirty = true; decor_dirty = true;
-                redraw_frames = std::max(redraw_frames, 2);
+                redraw_frames = std::max(redraw_frames, 1);
             }
         }
 
@@ -2392,7 +2401,7 @@ private:
                     mw.opacity = mw.is_special_type ? 1.0f : 0.0f;
             mw.scale = mw.is_special_type ? 1.0f : 0.93f;
                 }
-                bind_window_texture(mw); blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 2); return;
+                bind_window_texture(mw); blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 1); return;
             }
             auto* attr = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, win), nullptr);
             auto* geom = xcb_get_geometry_reply(conn, xcb_get_geometry(conn, win), nullptr);
@@ -2523,17 +2532,14 @@ private:
                              (!mw.is_fullscreen && mw.x <= 0 && mw.y <= 0 && mw.width >= screen->width_in_pixels && mw.height >= screen->height_in_pixels));
             if (is_bg_win) {
                 stacking_order.insert(stacking_order.begin(), win);
-                for (uint16_t m : std::initializer_list<uint16_t>{0, XCB_MOD_MASK_2, XCB_MOD_MASK_LOCK, XCB_MOD_MASK_2 | XCB_MOD_MASK_LOCK}) {
-                    xcb_grab_button(conn, 1, win, XCB_EVENT_MASK_BUTTON_PRESS, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 4, m);
-                    xcb_grab_button(conn, 1, win, XCB_EVENT_MASK_BUTTON_PRESS, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 5, m);
-                }
+                // Allow desktop window to handle its own Ctrl+Scroll zoom and wheel events
             } else {
                 stacking_order.push_back(win);
 
             }
             if (mw.client_id != XCB_NONE) client_to_frame[mw.client_id] = win;
             enforce_stacking_layers();
-            struts_dirty = true; blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 2); free(attr); free(geom);
+            struts_dirty = true; blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 1); free(attr); free(geom);
         }
 
         void remove_window(xcb_window_t win) {
@@ -3074,7 +3080,7 @@ private:
                                     if (windows[wid].is_special_type) full_redraw = true;
                                     float pad = windows[wid].no_decor ? 0.0f : cfg.shadow_size;
                                     mark_dirty_rect(windows[wid].cur_x - pad, windows[wid].cur_y - pad, windows[wid].cur_w + pad * 2.0f, windows[wid].cur_h + pad * 2.0f);
-                                    redraw_frames = std::max(redraw_frames, 2);
+                                    redraw_frames = std::max(redraw_frames, 1);
                                 }
                             }
                         }
@@ -3090,7 +3096,7 @@ private:
                         free(rg);
                     } else if (type == XCB_LEAVE_NOTIFY) {
                         for (auto& kv : windows) {
-                            if (kv.second.hover_btn != 0) { kv.second.hover_btn = 0; redraw_frames = std::max(redraw_frames, 2); }
+                            if (kv.second.hover_btn != 0) { kv.second.hover_btn = 0; redraw_frames = std::max(redraw_frames, 1); }
                         }
                     } else if (type == XCB_ENTER_NOTIFY) {
                         auto* e = reinterpret_cast<xcb_enter_notify_event_t*>(event);
@@ -3114,7 +3120,7 @@ private:
                             e->root_y >= win_menu.y && e->root_y <= win_menu.y + win_menu.item_h * 11.0f) {
                             nh = std::clamp((int)((e->root_y - win_menu.y) / win_menu.item_h), 0, 10);
                         }
-                        if (nh != win_menu.hover_idx) { win_menu.hover_idx = nh; redraw_frames = std::max(redraw_frames, 2); }
+                        if (nh != win_menu.hover_idx) { win_menu.hover_idx = nh; redraw_frames = std::max(redraw_frames, 1); }
                     } else if (type == XCB_MOTION_NOTIFY && expose_overview) {
                         auto* e = reinterpret_cast<xcb_motion_notify_event_t*>(event);
                         hover_x = e->root_x; hover_y = e->root_y;
@@ -3268,7 +3274,7 @@ private:
                             }
                         } else if (!alt_tab_active && (ke->detail == cached_f9 || (expose_overview && ke->detail == cached_esc)) && (ke->time - last_key_time > 180)) {
                             last_key_time = ke->time; expose_overview = (expose_overview && ke->detail == cached_esc) ? false : !expose_overview;
-                            redraw_frames = std::max(redraw_frames, 2); set_overlay_passthrough(!expose_overview);
+                            redraw_frames = std::max(redraw_frames, 1); set_overlay_passthrough(!expose_overview);
                         }
                     } else if (type == XCB_BUTTON_RELEASE) {
                         if (drag_mode != DRAG_NONE) {
@@ -3369,7 +3375,7 @@ private:
                             }
                             pending_drag_sync = (drag_mode != DRAG_MOVE);
                             if (drag_mode != DRAG_MOVE) { blur_dirty = true; decor_dirty = true; }
-                            redraw_frames = std::max(redraw_frames, 2);
+                            redraw_frames = std::max(redraw_frames, 1);
                         } else {
                             update_titlebar_hover_at(e->root_x, e->root_y);
                         }
@@ -3457,8 +3463,9 @@ private:
                                 enforce_stacking_layers(); blur_dirty = true; decor_dirty = true; redraw_frames = 2;
                                 xcb_flush(conn); free(event); continue;
                             }
+                            bool allow_alt_drag = (alt_held && !mw.is_special_type && (e->detail == 1 || e->detail == 3));
                             bool will_consume = (in_title && e->detail == 3 && !alt_held) ||
-                                                (alt_held && (e->detail == 1 || e->detail == 3)) ||
+                                                allow_alt_drag ||
                                                 ((in_title || edge != DRAG_NONE) && e->detail == 1);
                             if (!mw.is_special_type) {
                                 focus_window(hit);
@@ -3470,6 +3477,8 @@ private:
                             if (!will_consume) {
                                 xcb_allow_events(conn, XCB_ALLOW_REPLAY_POINTER, e->time);
                                 xcb_flush(conn);
+                                free(event);
+                                continue;
                             }
                             if (in_title && e->detail == 3 && !alt_held) {
                                 xcb_allow_events(conn, XCB_ALLOW_ASYNC_POINTER, e->time);
@@ -3478,7 +3487,7 @@ private:
                                 continue;
                             }
                             int btn_pad = (int)(4.0f * cfg.dpi_scale), btn_step = std::max(1, (int)(24.0f * cfg.dpi_scale)), btn_zone = btn_pad + btn_step * 3;
-                            if ((alt_held && (e->detail == 1 || e->detail == 3)) || ((in_title || edge != DRAG_NONE) && e->detail == 1)) {
+                            if (allow_alt_drag || ((in_title || edge != DRAG_NONE) && e->detail == 1)) {
                                 xcb_allow_events(conn, XCB_ALLOW_ASYNC_POINTER, e->time);
                                 xcb_flush(conn);
                                 int icon_zone = (int)(26.0f * cfg.dpi_scale);
@@ -3532,7 +3541,7 @@ private:
                         }
                         expose_overview = false;
                         hover_x = -1; hover_y = -1;
-                        redraw_frames = std::max(redraw_frames, 2);
+                        redraw_frames = std::max(redraw_frames, 1);
                         set_overlay_passthrough(true);
                     } else if (type == XCB_MAP_REQUEST) {
                         xcb_window_t w = reinterpret_cast<xcb_map_request_event_t*>(event)->window;
@@ -3544,6 +3553,14 @@ private:
                         bool tracked = windows.count(e->window) > 0;
                         if (tracked && (windows[e->window].is_fullscreen || windows[e->window].is_maximized)) {
                             ManagedWindow& mw = windows[e->window];
+                            if (mw.is_fullscreen && (e->value_mask & (XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT))) {
+                                update_monitors();
+                                MonitorRect fm = get_window_monitor(mw, false);
+                                mw.x = fm.x; mw.y = fm.y; mw.width = fm.w; mw.height = fm.h;
+                                mw.cur_x = mw.x; mw.cur_y = mw.y; mw.cur_w = mw.width; mw.cur_h = mw.height;
+                                uint32_t fv[4] = {(uint32_t)fm.x, (uint32_t)fm.y, (uint32_t)fm.w, (uint32_t)fm.h};
+                                xcb_configure_window(conn, e->window, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, fv);
+                            }
                             int th_m = mw.no_decor ? 0 : (int)titlebar_h();
                             xcb_configure_notify_event_t cn{};
                             cn.response_type = XCB_CONFIGURE_NOTIFY; cn.event = e->window; cn.window = e->window;
@@ -3557,8 +3574,9 @@ private:
                             if (tracked) windows[e->window].x = e->x;
                         }
                         if (e->value_mask & XCB_CONFIG_WINDOW_Y) {
-                            int ny = std::max(0, (int)e->y);
-                            if (tracked && windows[e->window].is_special_type) th = 0;
+                            bool is_sp = (tracked && windows[e->window].is_special_type);
+                            int ny = is_sp ? (int)e->y : std::max(0, (int)e->y);
+                            if (is_sp) th = 0;
                             if (tracked && th > 0 && ny == windows[e->window].y + th) ny = windows[e->window].y;
                             vals[idx++] = ny + th;
                             if (tracked) windows[e->window].y = ny;
@@ -3687,10 +3705,6 @@ private:
                                 } else {
                                     focus_window(w);
                                 }
-                            } else if (!windows[w].override_redirect && check_wm_tree_prop(w, atom_win_type, {atom_popup, atom_dropdown, atom_menu})) {
-                                active_client = w;
-                                xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, w, XCB_CURRENT_TIME);
-                                xcb_flush(conn);
                             }
                         }
                         wm_update_client_list(); raise_hot_corner();
@@ -3719,7 +3733,7 @@ private:
                                 if (is_window_minimized(e->window)) windows[e->window].minimizing = true;
                                 else windows[e->window].closing = true;
                             }
-                            blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 2);
+                            blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 1);
                         }
                     } else if (type == XCB_DESTROY_NOTIFY) {
                         xcb_window_t dw = reinterpret_cast<xcb_destroy_notify_event_t*>(event)->window;
@@ -3748,16 +3762,16 @@ private:
                     else if (type == XCB_PROPERTY_NOTIFY) {
                         auto* pe = reinterpret_cast<xcb_property_notify_event_t*>(event);
                         xcb_atom_t a = pe->atom;
-                        if (a == atom_wm_icon && windows.count(pe->window)) { update_window_icon(windows[pe->window]); redraw_frames = std::max(redraw_frames, 2); free(event); continue; }
+                        if (a == atom_wm_icon && windows.count(pe->window)) { update_window_icon(windows[pe->window]); redraw_frames = std::max(redraw_frames, 1); free(event); continue; }
                         if ((a == atom_net_wm_name || a == XCB_ATOM_WM_NAME) && windows.count(pe->window) && !windows[pe->window].no_decor) {
-                            update_window_title(windows[pe->window]); redraw_frames = std::max(redraw_frames, 2); free(event); continue;
+                            update_window_title(windows[pe->window]); redraw_frames = std::max(redraw_frames, 1); free(event); continue;
                         }
                         if (a == atom_strut || a == atom_strut_partial) { struts_dirty = true; refresh_struts(); free(event); continue; }
                         if (a == XCB_ATOM_WM_HINTS) {
                             xcb_window_t uw = windows.count(pe->window) ? pe->window : (client_to_frame.count(pe->window) ? client_to_frame[pe->window] : XCB_NONE);
                             if (uw != XCB_NONE && !is_frame_focused(windows[uw])) {
                                 windows[uw].urgent = check_window_urgent(uw);
-                                redraw_frames = std::max(redraw_frames, 2);
+                                redraw_frames = std::max(redraw_frames, 1);
                             }
                             free(event); continue;
                         }
@@ -3794,14 +3808,14 @@ private:
                                 enforce_stacking_layers();
                             }
                             if (mw.is_special_type) struts_dirty = true;
-                            blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 2);
-                        } else if (a == atom_root_pmap) { update_wallpaper(); redraw_frames = std::max(redraw_frames, 2); } else if (a == atom_active_win) { update_active_window(); redraw_frames = std::max(redraw_frames, 2); }
+                            blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 1);
+                        } else if (a == atom_root_pmap) { update_wallpaper(); redraw_frames = std::max(redraw_frames, 1); } else if (a == atom_active_win) { update_active_window(); redraw_frames = std::max(redraw_frames, 1); }
                     } else if (type == XCB_CONFIGURE_NOTIFY) {
                         auto* e = reinterpret_cast<xcb_configure_notify_event_t*>(event);
                         if (e->window == screen->root && e->width > 0 && e->height > 0) {
                             handle_screen_resize(e->width, e->height);
                         } else if (windows.count(e->window)) {
-                            redraw_frames = std::max(redraw_frames, 2); ManagedWindow& mw = windows[e->window];
+                            ManagedWindow& mw = windows[e->window];
                             int th = mw.no_decor ? 0 : (int)titlebar_h();
                             bool resized = (mw.tex_w != e->width || mw.tex_h != e->height || !mw.texture);
                             float dx = (float)(e->x - mw.x), dy = (float)((e->y - th) - mw.y);
@@ -3820,7 +3834,7 @@ private:
                                 mw.is_special_type = true;
                                 mw.no_decor = true;
                             }
-                            if (resized && e->width > 1 && e->height > 1) { bind_window_texture(mw); if (!mw.no_decor) { mw.title_text.clear(); update_window_title(mw); } blur_dirty = true; decor_dirty = true; }
+                            if (resized && e->width > 1 && e->height > 1) { bind_window_texture(mw); if (!mw.no_decor) { mw.title_text.clear(); update_window_title(mw); } blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 1); }
                             if (e->above_sibling != XCB_NONE && !mw.is_special_type) {
                                 stacking_order.erase(std::remove(stacking_order.begin(), stacking_order.end(), e->window), stacking_order.end());
                                 auto it = std::find(stacking_order.begin(), stacking_order.end(), e->above_sibling);

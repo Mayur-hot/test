@@ -11,8 +11,9 @@
 * **Selection & Handover (`init` / `cleanup`)**:
   * Claims `WM_S<screen>` and `_NET_WM_CM_S<screen>` with server timestamps (`PropertyNotify` on `owner_win`) and supports `--replace` handover from existing window managers (Openbox, IceWM, Fluxbox, Xfwm4, etc.) by reparenting and adopting active frames/clients cleanly.
   * Restores all mapped and hidden workspace windows back into `NormalState` and releases `SubstructureRedirect` on exit or `--replace`.
-* **Zero-Idle-CPU Event Scheduling (`run`)**:
-  * Uses `poll()` on the XCB file descriptor and `inotify` config watcher with an infinite timeout (`-1`) whenever no animations or dirty frames are pending (`0.0%` idle CPU usage, zero timer wakeups).
+* **Zero-Idle-CPU Event Scheduling & Safe Pointer Replay (`run`)**:
+  * Uses `poll()` on the XCB file descriptor and `inotify` config watcher with an infinite timeout (`-1`) whenever no animations or dirty frames are pending (`0.0%` idle CPU usage, single-frame damage redraws, and no-op `ConfigureNotify` filtering).
+  * Releases synchronous passive root pointer grabs cleanly on desktop/panel interactions (`XCB_ALLOW_REPLAY_POINTER`), avoids intercepting desktop `Ctrl+Scroll` zoom or `Alt+Drag` on special windows, and preserves negative `Y` coordinates for top auto-hide panels.
 * **Input-Only Decoration Windows (`sync_decor_input_window`)**:
   * Creates `XCB_WINDOW_CLASS_INPUT_ONLY` border/titlebar proxy windows shaped via `XShapeCombineRectangles` (`ShapeBounding` & `ShapeInput`) beneath each decorated frame to capture titlebar clicks, double-clicks, right-click menus, and 8-direction resize edge cursors (`decor_dirty` gated).
 * **Layer Caching (`compute_window_layer` / `enforce_stacking_layers`)**:
@@ -29,8 +30,9 @@
 * **Dual-Kawase Blur & Partial Damage (`run_kawase_blur` / `render`)**:
   * Renders visible windows into `scene_fbo` and runs half/quarter-resolution Kawase down/up passes only when a transparent or blurred window is visible on the active workspace.
   * Uses `GL_SCISSOR_TEST` + `glXCopySubBufferMESA` for partial screen updates when full-screen animations are inactive.
-* **Hardware Fullscreen Unredirection (`update_fullscreen_unredirect`)**:
-  * Unredirects opaque, non-CSD fullscreen windows on the active workspace for zero-overhead gaming/video playback, automatically re-redirecting when popups, menus, `Alt+Tab`, or Exposé overview open.
+* **Hardware Fullscreen Unredirection & Game Resolution Adaptation (`update_fullscreen_unredirect` / `handle_screen_resize`)**:
+  * Unredirects opaque, non-CSD fullscreen and monitor-covering borderless windows on the active workspace for zero-overhead gaming/video playback, automatically re-redirecting when popups, menus, `Alt+Tab`, or Exposé overview open.
+  * Adapts fullscreen game geometries and unredirect bounding shapes dynamically across `XRandR` resolution switches and fullscreen `ConfigureRequest` mode changes.
 
 ### 3. Multi-Monitor, Workspaces & EWMH Features
 * **Multi-Monitor & Per-Monitor Struts (`XRandR` / `refresh_struts` / `monitor_workarea`)**:

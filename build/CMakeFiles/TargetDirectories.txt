@@ -1,0 +1,7 @@
+/run/initramfs/memory/data/mint/Programs/projects/compositor/test/build/CMakeFiles/oxygenkwm.dir
+/run/initramfs/memory/data/mint/Programs/projects/compositor/test/build/CMakeFiles/edit_cache.dir
+/run/initramfs/memory/data/mint/Programs/projects/compositor/test/build/CMakeFiles/rebuild_cache.dir
+/run/initramfs/memory/data/mint/Programs/projects/compositor/test/build/CMakeFiles/list_install_components.dir
+/run/initramfs/memory/data/mint/Programs/projects/compositor/test/build/CMakeFiles/install.dir
+/run/initramfs/memory/data/mint/Programs/projects/compositor/test/build/CMakeFiles/install/local.dir
+/run/initramfs/memory/data/mint/Programs/projects/compositor/test/build/CMakeFiles/install/strip.dir
