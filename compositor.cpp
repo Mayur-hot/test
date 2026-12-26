@@ -1735,7 +1735,16 @@ private:
             xcb_change_property(conn, XCB_PROP_MODE_REPLACE, mw.id, atom_wm_state, XCB_ATOM_ATOM, 32, mw.is_maximized ? 2 : 0, st);
             bind_window_texture(mw);
             if (!mw.no_decor) { mw.title_text.clear(); update_window_title(mw); }
-            xcb_flush(conn); blur_dirty = true; decor_dirty = true; redraw_frames = 2;
+            int th_n = mw.no_decor ? 0 : (int)titlebar_h();
+            xcb_configure_notify_event_t cn{};
+            cn.response_type = XCB_CONFIGURE_NOTIFY; cn.event = mw.id; cn.window = mw.id;
+            cn.x = mw.x; cn.y = mw.y + th_n; cn.width = mw.width; cn.height = std::max(1, (int)mw.height - th_n);
+            xcb_send_event(conn, 0, mw.id, XCB_EVENT_MASK_STRUCTURE_NOTIFY, (const char*)&cn);
+            xcb_flush(conn);
+            bind_window_texture(mw);
+            sync_decor_input_window(mw);
+            enforce_stacking_layers();
+            blur_dirty = true; decor_dirty = true; redraw_frames = 2;
         }
 
         void sync_custom_binds() {
@@ -2240,6 +2249,7 @@ private:
                         }
                     if (cached_tab) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, cached_tab, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
                     if (cached_f4) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, cached_f4, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+                    if (cached_ret) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, cached_ret, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
                     if (xcb_keycode_t kc_f3 = XKeysymToKeycode(dpy, XK_F3)) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, kc_f3, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
                     if (xcb_keycode_t kc_sp = XKeysymToKeycode(dpy, XK_space)) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, kc_sp, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
 
@@ -3196,7 +3206,7 @@ private:
                         if (ke->detail == cached_tab && (ke->state & XCB_MOD_MASK_1)) {
                             if (expose_overview) { expose_overview = false; set_overlay_passthrough(true); }
                             if (ke->time - last_key_time > 80) { last_key_time = ke->time; wm_cycle_windows((ke->state & XCB_MOD_MASK_SHIFT) != 0); }
-                        } else if (ke->detail == cached_f && (ke->state & super_mask) && active_client != XCB_NONE && windows.count(active_client) && (ke->time - last_key_time > 180)) {
+                        } else if (((ke->detail == cached_f && (ke->state & super_mask)) || (ke->detail == cached_ret && (ke->state & XCB_MOD_MASK_1) && !(ke->state & XCB_MOD_MASK_CONTROL))) && active_client != XCB_NONE && windows.count(active_client) && (ke->time - last_key_time > 180)) {
                             last_key_time = ke->time;
                             wm_toggle_fullscreen(windows[active_client], 2);
                         } else if (ke->detail == cached_d && (ke->state & super_mask) && (ke->time - last_key_time > 180)) {
