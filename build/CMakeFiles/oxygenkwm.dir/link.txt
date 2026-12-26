@@ -1,1 +1,0 @@
-/usr/bin/c++ -O3 -DNDEBUG -Wl,--gc-sections,--as-needed,-O1 CMakeFiles/oxygenkwm.dir/compositor.cpp.o -o oxygenkwm  -lGL -lX11-xcb -lX11 -lxcb -lxcb-composite -lxcb-damage -lxcb-xfixes -lXfixes -lXext -lXrandr -lpangocairo-1.0 -lpango-1.0 -lgobject-2.0 -lglib-2.0 -lharfbuzz -lcairo /usr/lib/x86_64-linux-gnu/libGLX.so /usr/lib/x86_64-linux-gnu/libOpenGL.so 
