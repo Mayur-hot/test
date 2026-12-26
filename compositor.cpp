@@ -1824,6 +1824,7 @@ private:
 
         void wm_toggle_fullscreen(ManagedWindow& mw, int mode = 2) {
             mw.is_fullscreen = (mode == 2) ? !mw.is_fullscreen : (mode == 1);
+            if (mw.is_fullscreen) mw.is_maximized = false;
             mw.has_csd = !mw.is_special_type && is_client_decorated(mw.id);
             mw.no_decor = mw.is_fullscreen || mw.is_special_type || mw.has_csd;
             xcb_change_property(conn, XCB_PROP_MODE_REPLACE, mw.id, atom_wm_state, XCB_ATOM_ATOM, 32, mw.is_fullscreen ? 1 : 0, &atom_state_fullscreen);
