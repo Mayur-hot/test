@@ -1245,7 +1245,7 @@ private:
                     if (mw.minimized_hidden || mw.closing || mw.minimizing || (mw.workspace != current_workspace && !mw.sticky)) continue;
                     MonitorRect wm_mon = get_window_monitor(mw, false);
                     bool covers_mon = (!mw.is_special_type && mw.no_decor && mw.x <= wm_mon.x && mw.y <= wm_mon.y && mw.width >= wm_mon.w && mw.height >= wm_mon.h);
-                    if ((mw.is_fullscreen || covers_mon) && !mw.is_special_type && !mw.has_csd && !mw.has_alpha && mw.rule_opacity >= 0.99f) target = mw.id;
+                    if ((mw.is_fullscreen || covers_mon) && !mw.is_special_type && mw.rule_opacity >= 0.99f) target = mw.id;
                     break;
                 }
             }
@@ -1985,6 +1985,21 @@ private:
 
     void run_kawase_blur() {
             full_redraw = true;
+            update_fullscreen_unredirect();
+            if (unredirected_win != last_shape_unredir) {
+                last_shape_unredir = unredirected_win;
+                if (unredirected_win != XCB_NONE) {
+                    XRectangle empty_r = {0, 0, 0, 0};
+                    XShapeCombineRectangles(dpy, overlay_win, ShapeBounding, 0, 0, &empty_r, 1, ShapeSet, Unsorted);
+                    if (gl_child_win != XCB_NONE && gl_child_win != overlay_win) XShapeCombineRectangles(dpy, gl_child_win, ShapeBounding, 0, 0, &empty_r, 1, ShapeSet, Unsorted);
+                } else {
+                    XShapeCombineMask(dpy, overlay_win, ShapeBounding, 0, 0, None, ShapeSet);
+                    if (gl_child_win != XCB_NONE && gl_child_win != overlay_win) XShapeCombineMask(dpy, gl_child_win, ShapeBounding, 0, 0, None, ShapeSet);
+                    set_overlay_passthrough(!expose_overview);
+                }
+                XFlush(dpy);
+            }
+            if (unredirected_win != XCB_NONE) return;
             int sw = std::max(4, (int)screen->width_in_pixels), sh = std::max(4, (int)screen->height_in_pixels);
             glBindVertexArray(quad_vao); glDisable(GL_BLEND); glUseProgram(kawase_down_prog);
             glBindFramebuffer(GL_FRAMEBUFFER, blur_fbo[0]); glViewport(0, 0, sw / 2, sh / 2);
