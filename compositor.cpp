@@ -826,11 +826,7 @@ private:
         if (atom_gtk_ext == XCB_ATOM_NONE) atom_gtk_ext = get_atom("_GTK_FRAME_EXTENTS");
         if (atom_gtk_ext != XCB_ATOM_NONE) {
             auto* gr = xcb_get_property_reply(conn, xcb_get_property(conn, 0, w, atom_gtk_ext, XCB_ATOM_CARDINAL, 0, 4), nullptr);
-            bool has_ext = false;
-            if (gr && gr->format == 32 && xcb_get_property_value_length(gr) >= 16) {
-                uint32_t* v = (uint32_t*)xcb_get_property_value(gr);
-                has_ext = (v[0] > 0 || v[1] > 0 || v[2] > 0 || v[3] > 0);
-            }
+            bool has_ext = (gr && gr->format == 32 && xcb_get_property_value_length(gr) >= 16);
             free(gr);
             if (has_ext) return true;
         }
@@ -1265,7 +1261,7 @@ private:
         if (cfg.unredirect_fullscreen && !expose_overview && !win_menu.active && !fx_dlg.active && !alt_tab_active) {
             bool has_overlay_popup = false;
             for (const auto& kv : windows) {
-                if (!kv.second.minimized_hidden && !kv.second.closing && !is_effective_fullscreen(kv.second) && (kv.second.override_redirect || kv.second.keep_above)) {
+                if (!kv.second.minimized_hidden && !kv.second.closing && !is_effective_fullscreen(kv.second) && (kv.second.is_popup_menu || kv.second.keep_above)) {
                     has_overlay_popup = true; break;
                 }
             }
@@ -1274,8 +1270,8 @@ private:
                     if (!windows.count(*it)) continue;
                     const ManagedWindow& mw = windows[*it];
                     if (mw.minimized_hidden || mw.closing || mw.minimizing || (mw.workspace != current_workspace && !mw.sticky)) continue;
-                    if (!mw.override_redirect && !mw.is_special_type && is_effective_fullscreen(mw) && mw.rule_opacity >= 0.99f) target = mw.id;
-                    break;
+                    if (is_effective_fullscreen(mw) && mw.rule_opacity >= 0.99f) { target = mw.id; break; }
+                    if (!mw.is_special_type && !mw.override_redirect) break;
                 }
             }
         }
@@ -1385,9 +1381,12 @@ private:
     void update_active_window() {
         auto* reply = xcb_get_property_reply(conn, xcb_get_property(conn, 0, screen->root, atom_active_win, XCB_ATOM_WINDOW, 0, 1), nullptr);
         if (reply && reply->type == XCB_ATOM_WINDOW && reply->format == 32 && xcb_get_property_value_length(reply) >= 4) {
-            active_client = *(xcb_window_t*)xcb_get_property_value(reply);
+            xcb_window_t w = *(xcb_window_t*)xcb_get_property_value(reply);
+            if (!windows.count(w) && client_to_frame.count(w)) w = client_to_frame[w];
+            active_client = w;
         }
         free(reply);
+        sync_client_click_grab();
         blur_dirty = true; decor_dirty = true;
     }
 
@@ -1912,8 +1911,9 @@ private:
                 for (auto it = stacking_order.rbegin(); it != stacking_order.rend(); ++it) {
                     if (!windows.count(*it)) continue;
                     const ManagedWindow& mw = windows[*it];
-                    bool can_cycle = (!mw.is_special_type || is_effective_fullscreen(mw));
-                    bool has_tex_or_unredir = (mw.texture != 0 || *it == unredirected_win);
+                    bool is_fs = is_effective_fullscreen(mw);
+                    bool can_cycle = (!mw.is_special_type || is_fs);
+                    bool has_tex_or_unredir = (mw.texture != 0 || *it == unredirected_win || is_fs);
                     if (can_cycle && !mw.closing && !mw.minimized_hidden &&
                         (mw.workspace == current_workspace || mw.sticky) && has_tex_or_unredir)
                         alt_tab_list.push_back(*it);
@@ -1939,7 +1939,7 @@ private:
                     xcb_ungrab_button(conn, 1, w, XCB_MOD_MASK_ANY);
                 } else {
                     for (uint16_t m : std::initializer_list<uint16_t>{0, XCB_MOD_MASK_2, XCB_MOD_MASK_LOCK, XCB_MOD_MASK_2 | XCB_MOD_MASK_LOCK})
-                        xcb_grab_button(conn, 1, w, XCB_EVENT_MASK_BUTTON_PRESS, XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 1, m);
+                        xcb_grab_button(conn, 1, w, XCB_EVENT_MASK_BUTTON_PRESS, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 1, m);
                 }
             }
         }
@@ -2022,6 +2022,10 @@ private:
         stacking_order.insert(stacking_order.end(), normals.begin(), normals.end());
         if (!has_fs) stacking_order.insert(stacking_order.end(), docks.begin(), docks.end());
         stacking_order.insert(stacking_order.end(), overlays.begin(), overlays.end());
+        if (fs_win != XCB_NONE) {
+            stacking_order.erase(std::remove(stacking_order.begin(), stacking_order.end(), fs_win), stacking_order.end());
+            stacking_order.push_back(fs_win);
+        }
 
         for (xcb_window_t w : desks) {
             if (std::find(configured_desks.begin(), configured_desks.end(), w) == configured_desks.end()) {
@@ -3270,9 +3274,14 @@ private:
                             alt_tab_active = false;
                             if (alt_tab_idx < alt_tab_list.size()) {
                                 xcb_window_t target_w = alt_tab_list[alt_tab_idx];
-                                if (active_client != XCB_NONE && active_client != target_w && windows.count(active_client) && is_effective_fullscreen(windows[active_client])) {
-                                    wm_minimize_window(windows[active_client]);
+                                bool hid_fs = false;
+                                for (auto& kv : windows) {
+                                    if (kv.first != target_w && is_effective_fullscreen(kv.second)) {
+                                        wm_minimize_window(kv.second);
+                                        hid_fs = true;
+                                    }
                                 }
+                                if (hid_fs) restore_preferred_randr_modes();
                                 focus_window(target_w);
                             }
                             alt_tab_list.clear(); redraw_frames = 2; xcb_flush(conn);
@@ -3565,7 +3574,6 @@ private:
                         auto* e = reinterpret_cast<xcb_button_press_event_t*>(event);
                         if (e->event != screen->root && windows.count(e->event) && !windows[e->event].is_special_type) {
                             focus_window(e->event);
-                            xcb_allow_events(conn, XCB_ALLOW_REPLAY_POINTER, e->time);
                             xcb_flush(conn); free(event); continue;
                         }
                         if (drag_mode != DRAG_NONE) { free(event); continue; }
@@ -3885,7 +3893,7 @@ private:
                                 }
                             } else {
                                 update_icon_geometry(windows[e->window]);
-                                xcb_flush(conn);
+                                free(xcb_get_input_focus_reply(conn, xcb_get_input_focus(conn), nullptr));
                                 if (windows[e->window].decor_win != XCB_NONE) {
                                     xcb_destroy_window(conn, windows[e->window].decor_win);
                                     windows[e->window].decor_win = XCB_NONE;
@@ -3995,7 +4003,7 @@ private:
                         auto* e = reinterpret_cast<xcb_configure_notify_event_t*>(event);
                         if (e->window == screen->root && e->width > 0 && e->height > 0) {
                             handle_screen_resize(e->width, e->height);
-                        } else if (windows.count(e->window)) {
+                        } else if (windows.count(e->window) && !windows[e->window].closing) {
                             ManagedWindow& mw = windows[e->window];
                             int th = mw.no_decor ? 0 : (int)titlebar_h();
                             bool resized = (mw.tex_w != e->width || mw.tex_h != e->height || !mw.texture);
@@ -4015,7 +4023,17 @@ private:
                                 mw.is_special_type = true;
                                 mw.no_decor = true;
                             }
-                            if (resized && e->width > 1 && e->height > 1) { bind_window_texture(mw); if (!mw.no_decor) { mw.title_text.clear(); update_window_title(mw); } blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 1); }
+                            if (resized && e->width > 1 && e->height > 1) {
+                                if (is_effective_fullscreen(mw)) {
+                                    enforce_stacking_layers();
+                                    update_fullscreen_unredirect();
+                                    xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, e->window, XCB_CURRENT_TIME);
+                                } else {
+                                    bind_window_texture(mw);
+                                    if (!mw.no_decor) { mw.title_text.clear(); update_window_title(mw); }
+                                }
+                                blur_dirty = true; decor_dirty = true; redraw_frames = std::max(redraw_frames, 1);
+                            }
                             if (e->above_sibling != XCB_NONE && !mw.is_special_type) {
                                 stacking_order.erase(std::remove(stacking_order.begin(), stacking_order.end(), e->window), stacking_order.end());
                                 auto it = std::find(stacking_order.begin(), stacking_order.end(), e->above_sibling);
@@ -4091,7 +4109,35 @@ private:
                         { xcb_get_file_descriptor(conn), POLLIN, 0 },
                         { inotify_fd, POLLIN, 0 }
                     };
-                    poll(fds, (inotify_fd >= 0) ? 2 : 1, 250);
+                    xcb_window_t active_fs = unredirected_win;
+                    if (active_fs == XCB_NONE) {
+                        for (const auto& kv : windows)
+                            if (is_effective_fullscreen(kv.second)) { active_fs = kv.first; break; }
+                    }
+                    int wait_ms = (active_fs != XCB_NONE && !alt_tab_active) ? 35 : 250;
+                    poll(fds, (inotify_fd >= 0) ? 2 : 1, wait_ms);
+                    if (active_fs != XCB_NONE && !alt_tab_active && cached_tab && (cached_alt_l || cached_alt_r)) {
+                        char km[32] = {0};
+                        XQueryKeymap(dpy, km);
+                        auto key_down = [&](xcb_keycode_t kc) { return kc > 0 && ((km[kc >> 3] >> (kc & 7)) & 1); };
+                        if ((key_down(cached_alt_l) || key_down(cached_alt_r)) && key_down(cached_tab)) {
+                            for (auto& kv : windows) {
+                                if (is_effective_fullscreen(kv.second)) {
+                                    wm_minimize_window(kv.second);
+                                    kv.second.minimized_hidden = true;
+                                    release_window_texture(kv.second);
+                                }
+                            }
+                            restore_preferred_randr_modes();
+                            update_fullscreen_unredirect();
+                            xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, screen->root, XCB_CURRENT_TIME);
+                            XUngrabKeyboard(dpy, CurrentTime);
+                            XUngrabPointer(dpy, CurrentTime);
+                            wm_cycle_windows(key_down(cached_shift_l) || key_down(cached_shift_r));
+                            redraw_frames = 2;
+                            xcb_flush(conn); XFlush(dpy);
+                        }
+                    }
                 }
             }
         }
