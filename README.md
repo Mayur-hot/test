@@ -9,9 +9,10 @@
 * **OpenGL / GLX Compositing & Dual-Kawase Blur**:
   * Zero-copy `GLX_EXT_texture_from_pixmap` binding (with automatic `XGetImage` software fallback for `llvmpipe`/VMs and GLSL 1.20 down-conversion for older GPUs).
   * Multi-pass Dual-Kawase background blur (`GL_FRAMEBUFFER` half/quarter downsampling + upsampling) for transparent windows and per-app rules.
-  * Fullscreen game unredirection (`unredirect_fullscreen=1`) for both EWMH fullscreen and borderless/override-redirect games—raising active games above panels/windows, including them in **`Alt+Tab`**, and suspending compositor passes for zero GPU overhead.
+  * Fullscreen game unredirection (`unredirect_fullscreen=1`) for both EWMH fullscreen and borderless/override-redirect games—raising active games above panels/windows, including them in **`Alt+Tab`**, restoring native `XRandR` resolutions on exit, and suspending compositor passes for zero GPU overhead.
 * **Thunar++ Desktop, Panel & Multi-Distro Session Support**:
-  * Recognizes `WM_WINDOW_ROLE` `thunarcpp-*` windows (`thunarcpp-desktop`, `thunarcpp-osd`, `thunarcpp-logout-backdrop`) as borderless special layers, preserves 1st-click popover interaction & outside-click dismissal on panel menus, and focuses Lock Screen shields cleanly.
+  * Per-inactive-window click-to-focus with **zero root passive button grabs**, keeping panel hover, Start Menu / Calendar / Power / Volume / Wi-Fi popovers, and desktop icon interactions completely native.
+  * Recognizes `WM_WINDOW_ROLE` `thunarcpp-*` windows (`thunarcpp-desktop`, `thunarcpp-osd`, `thunarcpp-logout-backdrop`) as borderless special layers, focuses Lock Screen shields cleanly, and hands over all windows cleanly on `--replace` with Openbox, IceWM, and Fluxbox.
   * Full GTK3 `_NET_WM_SYNC_REQUEST` / `_NET_WM_FRAME_DRAWN` frame pacing so `thunarcpp` tabs, split panes, and dialogs never stall, while sleeping at **0.0% idle CPU** (`poll()` + queued XCB event draining).
   * Respects `$XDG_CONFIG_HOME`, guards `<execinfo.h>` for `musl` distros, and launches terminals via smart `"auto"` detection (`xfce4-terminal` D-Bus / `--disable-server` safe launch, `alacritty`, `kitty`, `konsole`, `gnome-terminal`, `ptyxis`, `lxterminal`, `xterm`).
 * **Multi-Monitor & EWMH Urgency Support**:
