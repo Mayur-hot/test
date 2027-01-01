@@ -4161,29 +4161,11 @@ private:
             uint32_t early_zero = 0;
             xcb_change_window_attributes(conn, screen->root, XCB_CW_EVENT_MASK, &early_zero);
             if (!compositor_only && atom_wm_sn != XCB_ATOM_NONE) xcb_set_selection_owner(conn, XCB_NONE, atom_wm_sn, XCB_CURRENT_TIME);
-            xcb_flush(conn);
-            XSync(dpy, False);
-            if (gl_ctx) { glXMakeCurrent(dpy, None, nullptr); }
-            if (glx_overlay_win) { glXDestroyWindow(dpy, glx_overlay_win); glx_overlay_win = 0; }
-            if (gl_child_win != XCB_NONE && gl_child_win != overlay_win) { xcb_destroy_window(conn, gl_child_win); gl_child_win = XCB_NONE; }
-            if (overlay_win != XCB_NONE) {
-                XShapeCombineMask(dpy, overlay_win, ShapeBounding, 0, 0, None, ShapeSet);
-                XShapeCombineMask(dpy, overlay_win, ShapeInput, 0, 0, None, ShapeSet);
-                xcb_unmap_window(conn, overlay_win);
-                overlay_win = XCB_NONE;
-            }
-            xcb_composite_unredirect_subwindows(conn, screen->root, XCB_COMPOSITE_REDIRECT_MANUAL);
-            xcb_composite_release_overlay_window(conn, screen->root);
-            xcb_flush(conn);
-            XSync(dpy, False);
-            // Release SubstructureRedirect and selection ownership so incoming `--replace` WM can take over cleanly
-            uint32_t zero_mask = 0;
-            xcb_change_window_attributes(conn, screen->root, XCB_CW_EVENT_MASK, &zero_mask);
             xcb_ungrab_key(conn, XCB_GRAB_ANY, screen->root, XCB_MOD_MASK_ANY);
             xcb_ungrab_button(conn, XCB_BUTTON_INDEX_ANY, screen->root, XCB_MOD_MASK_ANY);
-            if (atom_wm_sn != XCB_ATOM_NONE) xcb_set_selection_owner(conn, XCB_NONE, atom_wm_sn, XCB_CURRENT_TIME);
             if (atom_cm_sn != XCB_ATOM_NONE) xcb_set_selection_owner(conn, XCB_NONE, atom_cm_sn, XCB_CURRENT_TIME);
             xcb_flush(conn);
+            XSync(dpy, False);
             for (auto& kv : windows) {
                 if (kv.second.decor_win != XCB_NONE) { xcb_destroy_window(conn, kv.second.decor_win); kv.second.decor_win = XCB_NONE; }
                 if (!kv.second.no_decor && !kv.second.minimized_hidden) {
