@@ -33,6 +33,8 @@
 #include <chrono>
 #include <pango/pangocairo.h>
 static volatile sig_atomic_t g_running = 1;
+static xcb_connection_t* g_crash_conn = nullptr;
+static xcb_window_t g_crash_root = XCB_NONE;
 
 PFNGLXBINDTEXIMAGEEXTPROC glXBindTexImageEXT = nullptr;
 PFNGLXRELEASETEXIMAGEEXTPROC glXReleaseTexImageEXT = nullptr;
@@ -358,6 +360,8 @@ struct ManagedWindow {
     bool is_special_type = false;
     bool is_passive_overlay = false;
     bool is_popup_menu = false;
+    bool is_non_fs_type = false;
+    std::string cached_role;
     int cached_layer = 1; // 0=desk, 1=normal, 2=dock, 3=overlay
     uint32_t pid = 0;
     int workspace = 0;
@@ -481,7 +485,8 @@ private:
         fx_dlg.y = ((float)screen->height_in_pixels - fx_dlg.h) * 0.5f;
         fx_dlg.hover_row = -1;
         refresh_fx_textures();
-        xcb_grab_keyboard(conn, 1, screen->root, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+        auto* mgr = xcb_grab_keyboard_reply(conn, xcb_grab_keyboard(conn, 1, screen->root, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC), nullptr);
+        free(mgr);
         set_overlay_passthrough(false);
         redraw_frames = 2;
     }
@@ -530,7 +535,8 @@ private:
         win_menu.y = std::clamp(py, 4.0f, std::max(4.0f, (float)screen->height_in_pixels - mh - 4.0f));
         win_menu.hover_idx = default_hover;
         init_menu_textures(true);
-        xcb_grab_keyboard(conn, 1, screen->root, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+        auto* mgr = xcb_grab_keyboard_reply(conn, xcb_grab_keyboard(conn, 1, screen->root, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC), nullptr);
+        free(mgr);
         set_overlay_passthrough(false);
         redraw_frames = 2;
     }
@@ -659,8 +665,33 @@ private:
     int redraw_frames = 1;
     int damage_event_base = 0;
     int inotify_fd = -1;
-    uint16_t super_mask = XCB_MOD_MASK_4;
+    uint16_t super_mask = XCB_MOD_MASK_4, alt_mask = XCB_MOD_MASK_1;
     xcb_keycode_t cached_f9 = 0, cached_esc = 0, cached_tab = 0, cached_alt_l = 0, cached_alt_r = 0, cached_shift_l = 0, cached_shift_r = 0, cached_f4 = 0, cached_ret = 0, cached_left = 0, cached_right = 0, cached_up = 0, cached_down = 0, cached_q = 0, cached_d = 0, cached_f = 0;
+    xcb_keycode_t cached_n = 0, cached_x = 0, cached_m = 0, cached_r = 0, cached_s = 0, cached_a = 0, cached_e = 0, cached_c = 0, cached_f3 = 0, cached_space = 0;
+    void apply_size_hints(ManagedWindow& mw, int& w, int& h) {
+        XSizeHints sh{}; long sup = 0;
+        int th = mw.no_decor ? 0 : (int)titlebar_h();
+        if (!XGetWMNormalHints(dpy, mw.id, &sh, &sup)) return;
+        int cw = w, ch = std::max(1, h - th);
+        if ((sh.flags & PResizeInc) && sh.width_inc > 1) {
+            int bw = (sh.flags & PBaseSize) ? sh.base_width : ((sh.flags & PMinSize) ? sh.min_width : 0);
+            if (cw > bw) cw = bw + ((cw - bw) / sh.width_inc) * sh.width_inc;
+        }
+        if ((sh.flags & PResizeInc) && sh.height_inc > 1) {
+            int bh = (sh.flags & PBaseSize) ? sh.base_height : ((sh.flags & PMinSize) ? sh.min_height : 0);
+            if (ch > bh) ch = bh + ((ch - bh) / sh.height_inc) * sh.height_inc;
+        }
+        w = std::max(120, cw); h = std::max(80, ch + th);
+    }
+    void cancel_all_grabs() {
+        if (!conn) return;
+        if (alt_tab_active || win_menu.active || fx_dlg.active) xcb_ungrab_keyboard(conn, XCB_CURRENT_TIME);
+        if (drag_mode != DRAG_NONE) xcb_ungrab_pointer(conn, XCB_CURRENT_TIME);
+        alt_tab_active = false; alt_tab_list.clear();
+        win_menu.active = false; win_menu.target = XCB_NONE; win_menu.hover_idx = -1;
+        fx_dlg.active = false; fx_dlg.hover_row = -1;
+        drag_mode = DRAG_NONE; drag_win = XCB_NONE; snap_preview = 0;
+    }
     std::vector<xcb_window_t> show_desktop_wins;
     int current_workspace = 0;
     static constexpr int NUM_WORKSPACES = 4;
@@ -680,6 +711,7 @@ private:
     Cursor cur_arrow = 0, cur_move = 0, cur_se = 0, cur_sw = 0, cur_h = 0, cur_v = 0;
     bool replace_wm = false;
     bool compositor_only = false;
+    bool subwindows_redirected = false;
     bool alt_tab_active = false;
     size_t alt_tab_idx = 0;
     float alt_tab_smooth_idx = 0.0f;
@@ -758,10 +790,18 @@ private:
             file.open(cfg_path);
         }
         std::string line;
+        auto trim = [](std::string s) {
+            size_t a = s.find_first_not_of(" \t\r\n");
+            if (a == std::string::npos) return std::string();
+            size_t b = s.find_last_not_of(" \t\r\n");
+            return s.substr(a, b - a + 1);
+        };
         while (std::getline(file, line)) {
+            auto hash = line.find('#');
+            if (hash != std::string::npos) line.erase(hash);
             auto eq = line.find('=');
             if (eq == std::string::npos) continue;
-            std::string k = line.substr(0, eq), val = line.substr(eq + 1);
+            std::string k = trim(line.substr(0, eq)), val = trim(line.substr(eq + 1));
             if (k == "bind") {
                 auto colon = val.find(':');
                 if (colon != std::string::npos && colon > 0)
@@ -1002,9 +1042,11 @@ private:
         }
     }
 
+    uint16_t last_fb_w = 0, last_fb_h = 0;
     void handle_screen_resize(uint16_t nw, uint16_t nh) {
         if (nw == 0 || nh == 0) return;
-        bool dim_changed = (screen->width_in_pixels != nw || screen->height_in_pixels != nh);
+        bool dim_changed = (last_fb_w != nw || last_fb_h != nh || screen->width_in_pixels != nw || screen->height_in_pixels != nh);
+        last_fb_w = nw; last_fb_h = nh;
         screen->width_in_pixels = nw;
         screen->height_in_pixels = nh;
         Screen* xscr = DefaultScreenOfDisplay(dpy);
@@ -1032,16 +1074,13 @@ private:
             if (mw.is_special_type || mw.minimized_hidden) continue;
             MonitorRect m = get_window_monitor(mw, !mw.is_fullscreen);
             int th = mw.no_decor ? 0 : (int)titlebar_h();
-            if (mw.is_maximized || mw.is_fullscreen) {
+            if (mw.is_fullscreen) {
                 mw.x = m.x; mw.y = m.y; mw.width = m.w; mw.height = m.h;
-                if (mw.is_fullscreen) {
-                    uint32_t fv[4] = {(uint32_t)m.x, (uint32_t)m.y, (uint32_t)m.w, (uint32_t)m.h};
-                    xcb_configure_window(conn, mw.id, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, fv);
-                    xcb_configure_notify_event_t fcn{};
-                    fcn.response_type = XCB_CONFIGURE_NOTIFY; fcn.event = mw.id; fcn.window = mw.id;
-                    fcn.x = m.x; fcn.y = m.y; fcn.width = m.w; fcn.height = m.h;
-                    xcb_send_event(conn, 0, mw.id, XCB_EVENT_MASK_STRUCTURE_NOTIFY, (const char*)&fcn);
-                }
+                mw.cur_x = mw.x; mw.cur_y = mw.y; mw.cur_w = mw.width; mw.cur_h = mw.height;
+                continue;
+            }
+            if (mw.is_maximized) {
+                mw.x = m.x; mw.y = m.y; mw.width = m.w; mw.height = m.h;
             } else {
                 mw.width = std::min<uint16_t>(mw.width, std::max<int>(200, m.w - 16));
                 mw.height = std::min<uint16_t>(mw.height, std::max<int>(140, m.h - 16));
@@ -1283,10 +1322,18 @@ private:
         }
         if (target != XCB_NONE) {
             unredirected_win = target;
-            if (windows.count(target)) release_window_texture(windows[target]);
+            if (windows.count(target)) {
+                ManagedWindow& mw = windows[target];
+                release_window_texture(mw);
+                if (mw.decor_win != XCB_NONE) { xcb_destroy_window(conn, mw.decor_win); mw.decor_win = XCB_NONE; }
+                uint32_t top = XCB_STACK_MODE_ABOVE;
+                xcb_configure_window(conn, target, XCB_CONFIG_WINDOW_STACK_MODE, &top);
+                xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, target, XCB_CURRENT_TIME);
+            }
             xcb_composite_unredirect_window(conn, target, XCB_COMPOSITE_REDIRECT_MANUAL);
             if (cfg.hot_corner) raise_hot_corner();
         }
+        sync_overlay_unredirect_shape();
         xcb_flush(conn);
     }
 
@@ -1305,13 +1352,13 @@ private:
         if (mw.minimized_hidden || mw.closing || mw.minimizing) return false;
         if (mw.is_fullscreen) return true;
         if (mw.is_special_type || mw.override_redirect) {
-            std::string role = const_cast<Compositor*>(this)->get_window_role(mw.id);
-            if (role.rfind("thunarcpp-", 0) == 0) return false;
-            if (const_cast<Compositor*>(this)->check_wm_tree_prop(mw.id, atom_win_type, {atom_desktop, atom_dock, atom_popup, atom_menu, atom_dropdown, atom_tooltip, atom_notification, atom_toolbar, atom_utility, atom_splash})) return false;
+            if (mw.cached_role.rfind("thunarcpp-", 0) == 0 || mw.is_non_fs_type) return false;
             if (mw.is_special_type && !mw.override_redirect) return false;
         }
         MonitorRect wm_mon = const_cast<Compositor*>(this)->get_window_monitor(mw, false);
-        return (mw.no_decor && mw.x <= wm_mon.x && mw.y <= wm_mon.y && mw.width >= wm_mon.w && mw.height >= wm_mon.h);
+        bool covers_mon = (mw.x <= wm_mon.x && mw.y <= wm_mon.y && mw.width >= wm_mon.w && mw.height >= wm_mon.h);
+        bool covers_root = (mw.x <= 0 && mw.y <= 0 && mw.width >= screen->width_in_pixels && mw.height >= screen->height_in_pixels);
+        return (mw.no_decor && (covers_mon || covers_root));
     }
 
     bool is_frame_focused(const ManagedWindow& mw) {
@@ -1568,11 +1615,9 @@ private:
             if (mw.glx_pixmap && mw.texture) {
                 glXWaitX();
                 glBindTexture(GL_TEXTURE_2D, mw.texture);
-                while (glGetError() != GL_NO_ERROR) {}
-                glXReleaseTexImageEXT(dpy, mw.glx_pixmap, GLX_FRONT_LEFT_EXT);
-                glXBindTexImageEXT(dpy, mw.glx_pixmap, GLX_FRONT_LEFT_EXT, nullptr);
-                if (glGetError() != GL_NO_ERROR) {
-                    bind_window_texture(mw);
+                if (mw.override_redirect) {
+                    glXReleaseTexImageEXT(dpy, mw.glx_pixmap, GLX_FRONT_LEFT_EXT);
+                    glXBindTexImageEXT(dpy, mw.glx_pixmap, GLX_FRONT_LEFT_EXT, nullptr);
                 }
             } else {
                 bind_window_texture(mw);
@@ -1749,7 +1794,9 @@ private:
             mw.is_maximized = !mw.is_maximized;
             if (mw.is_maximized) {
                 mw.saved_x = mw.x; mw.saved_y = mw.y; mw.saved_w = mw.width; mw.saved_h = mw.height;
-                mw.x = m.x; mw.y = m.y; mw.width = m.w; mw.height = m.h;
+                int nw = m.w, nh = m.h;
+                apply_size_hints(mw, nw, nh);
+                mw.x = m.x + (m.w - nw) / 2; mw.y = m.y; mw.width = (uint16_t)nw; mw.height = (uint16_t)nh;
             } else {
                 mw.x = mw.saved_x; mw.y = mw.saved_y; mw.width = mw.saved_w; mw.height = mw.saved_h;
             }
@@ -1919,10 +1966,25 @@ private:
                         alt_tab_list.push_back(*it);
                 }
                 if (alt_tab_list.empty()) return;
+                auto* gr = xcb_grab_keyboard_reply(conn, xcb_grab_keyboard(conn, 1, screen->root, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC), nullptr);
+                bool grabbed = (gr && gr->status == XCB_GRAB_STATUS_SUCCESS);
+                free(gr);
+                if (!grabbed) {
+                    XUngrabKeyboard(dpy, CurrentTime);
+                    XSync(dpy, False);
+                    gr = xcb_grab_keyboard_reply(conn, xcb_grab_keyboard(conn, 1, screen->root, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC), nullptr);
+                    grabbed = (gr && gr->status == XCB_GRAB_STATUS_SUCCESS);
+                    free(gr);
+                }
+                if (!grabbed) {
+                    alt_tab_idx = (alt_tab_list.size() > 1) ? 1 : 0;
+                    focus_window(alt_tab_list[alt_tab_idx]);
+                    alt_tab_list.clear();
+                    return;
+                }
                 alt_tab_active = true;
                 update_fullscreen_unredirect();
                 alt_tab_idx = (alt_tab_list.size() > 1) ? 1 : 0;
-                xcb_grab_keyboard(conn, 1, screen->root, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
             } else if (!alt_tab_list.empty()) {
                 alt_tab_idx = reverse ? ((alt_tab_idx + alt_tab_list.size() - 1) % alt_tab_list.size()) : ((alt_tab_idx + 1) % alt_tab_list.size());
             }
@@ -2103,6 +2165,7 @@ private:
             XSetEventQueueOwner(dpy, XCBOwnsEventQueue);
             init_config_watcher();
             screen = xcb_setup_roots_iterator(xcb_get_setup(conn)).data;
+            g_crash_conn = conn; g_crash_root = screen->root;
             const auto* dmg_ext = xcb_get_extension_data(conn, &xcb_damage_id);
             if (dmg_ext && dmg_ext->present) { damage_event_base = dmg_ext->first_event; xcb_damage_query_version(conn, XCB_DAMAGE_MAJOR_VERSION, XCB_DAMAGE_MINOR_VERSION); }
             glXBindTexImageEXT = (PFNGLXBINDTEXIMAGEEXTPROC)glXGetProcAddress((const GLubyte*)"glXBindTexImageEXT");
@@ -2244,25 +2307,25 @@ private:
 
             // Wait for Openbox/IceWM/Fluxbox to reparent clients to root and map them
             if (replace_wm) {
-                for (int w = 0; w < 25; ++w) {
+                for (int w = 0; w < 30; ++w) {
                     xcb_generic_event_t* ev = nullptr;
+                    bool got_wm_ev = false;
                     while ((ev = xcb_poll_for_event(conn))) {
                         uint8_t et = ev->response_type & ~0x80;
                         if (et == XCB_MAP_REQUEST) {
-                            xcb_window_t mw_id = reinterpret_cast<xcb_map_request_event_t*>(ev)->window;
-                            xcb_map_window(conn, mw_id);
+                            xcb_map_window(conn, reinterpret_cast<xcb_map_request_event_t*>(ev)->window);
+                            got_wm_ev = true;
                         } else if (et == XCB_REPARENT_NOTIFY) {
                             auto* re = reinterpret_cast<xcb_reparent_notify_event_t*>(ev);
-                            if (re->parent == screen->root) xcb_map_window(conn, re->window);
+                            if (re->parent == screen->root) { xcb_map_window(conn, re->window); got_wm_ev = true; }
                         }
                         free(ev);
                     }
                     xcb_flush(conn);
-                    usleep(25000);
+                    if (!got_wm_ev && w >= 6) break;
+                    usleep(20000);
                 }
-                xcb_grab_server(conn);
-                free(xcb_get_input_focus_reply(conn, xcb_get_input_focus(conn), nullptr));
-                xcb_ungrab_server(conn);
+                XSync(dpy, False);
             }
 
             // Now safely redirect subwindows with retry in case old compositor just released
@@ -2274,6 +2337,7 @@ private:
                 usleep(50000);
             }
             if (comp_err) { std::cerr << "Another compositor still holds redirection!\n"; free(comp_err); return false; }
+            subwindows_redirected = true;
 
             auto* ov = xcb_composite_get_overlay_window_reply(conn, xcb_composite_get_overlay_window(conn, screen->root), nullptr);
             if (!ov) return false;
@@ -2290,19 +2354,22 @@ private:
             if (cfg.hot_corner) { xcb_map_window(conn, hot_corner_win); raise_hot_corner(); }
             {
                 XModifierKeymap* modmap = XGetModifierMapping(dpy);
-                xcb_keycode_t sup_l = XKeysymToKeycode(dpy, XK_Super_L);
-                xcb_keycode_t sup_r = XKeysymToKeycode(dpy, XK_Super_R);
+                xcb_keycode_t sup_l = XKeysymToKeycode(dpy, XK_Super_L), sup_r = XKeysymToKeycode(dpy, XK_Super_R);
+                xcb_keycode_t alt_l = XKeysymToKeycode(dpy, XK_Alt_L), alt_r = XKeysymToKeycode(dpy, XK_Alt_R);
                 if (modmap) {
                     for (int m = 3; m < 8; ++m) {
                         for (int k = 0; k < modmap->max_keypermod; ++k) {
                             xcb_keycode_t kc = modmap->modifiermap[m * modmap->max_keypermod + k];
                             if (kc && (kc == sup_l || kc == sup_r)) super_mask = (uint16_t)(1 << m);
+                            if (kc && (kc == alt_l || kc == alt_r)) alt_mask = (uint16_t)(1 << m);
                         }
                     }
                     XFreeModifiermap(modmap);
                 }
             }
-            cached_f9 = XKeysymToKeycode(dpy, XK_F9); cached_esc = XKeysymToKeycode(dpy, XK_Escape); cached_tab = XKeysymToKeycode(dpy, XK_Tab); cached_alt_l = XKeysymToKeycode(dpy, XK_Alt_L); cached_alt_r = XKeysymToKeycode(dpy, XK_Alt_R); cached_shift_l = XKeysymToKeycode(dpy, XK_Shift_L); cached_shift_r = XKeysymToKeycode(dpy, XK_Shift_R); cached_f4 = XKeysymToKeycode(dpy, XK_F4); cached_ret = XKeysymToKeycode(dpy, XK_Return); cached_left = XKeysymToKeycode(dpy, XK_Left); cached_right = XKeysymToKeycode(dpy, XK_Right); cached_up = XKeysymToKeycode(dpy, XK_Up); cached_down = XKeysymToKeycode(dpy, XK_Down); cached_q = XKeysymToKeycode(dpy, XK_q); cached_d = XKeysymToKeycode(dpy, XK_d); cached_f = XKeysymToKeycode(dpy, XK_f); for (int w = 0; w < 4; ++w) cached_ws[w] = XKeysymToKeycode(dpy, XK_1 + w);
+            cached_f9 = XKeysymToKeycode(dpy, XK_F9); cached_esc = XKeysymToKeycode(dpy, XK_Escape); cached_tab = XKeysymToKeycode(dpy, XK_Tab); cached_alt_l = XKeysymToKeycode(dpy, XK_Alt_L); cached_alt_r = XKeysymToKeycode(dpy, XK_Alt_R); cached_shift_l = XKeysymToKeycode(dpy, XK_Shift_L); cached_shift_r = XKeysymToKeycode(dpy, XK_Shift_R); cached_f4 = XKeysymToKeycode(dpy, XK_F4); cached_ret = XKeysymToKeycode(dpy, XK_Return); cached_left = XKeysymToKeycode(dpy, XK_Left); cached_right = XKeysymToKeycode(dpy, XK_Right); cached_up = XKeysymToKeycode(dpy, XK_Up); cached_down = XKeysymToKeycode(dpy, XK_Down); cached_q = XKeysymToKeycode(dpy, XK_q); cached_d = XKeysymToKeycode(dpy, XK_d); cached_f = XKeysymToKeycode(dpy, XK_f);
+            cached_n = XKeysymToKeycode(dpy, XK_n); cached_x = XKeysymToKeycode(dpy, XK_x); cached_m = XKeysymToKeycode(dpy, XK_m); cached_r = XKeysymToKeycode(dpy, XK_r); cached_s = XKeysymToKeycode(dpy, XK_s); cached_a = XKeysymToKeycode(dpy, XK_a); cached_e = XKeysymToKeycode(dpy, XK_e); cached_c = XKeysymToKeycode(dpy, XK_c); cached_f3 = XKeysymToKeycode(dpy, XK_F3); cached_space = XKeysymToKeycode(dpy, XK_space);
+            for (int w = 0; w < 4; ++w) cached_ws[w] = XKeysymToKeycode(dpy, XK_1 + w);
             xcb_atom_t a_above = get_atom("_NET_WM_STATE_ABOVE"), a_sticky = get_atom("_NET_WM_STATE_STICKY");
             xcb_atom_t a_skip_tb = get_atom("_NET_WM_STATE_SKIP_TASKBAR"), a_skip_pg = get_atom("_NET_WM_STATE_SKIP_PAGER");
             xcb_atom_t a_dgeom = get_atom("_NET_DESKTOP_GEOMETRY"), a_dview = get_atom("_NET_DESKTOP_VIEWPORT");
@@ -2332,15 +2399,13 @@ private:
                             xcb_grab_key(conn, 1, screen->root, super_mask | XCB_MOD_MASK_CONTROL | m, dir_kc, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
                             xcb_grab_key(conn, 1, screen->root, super_mask | XCB_MOD_MASK_SHIFT | m, dir_kc, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
                         }
-                    if (cached_tab) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, cached_tab, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-                    if (cached_f4) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, cached_f4, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-                    if (cached_ret) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, cached_ret, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-                    if (xcb_keycode_t kc_f3 = XKeysymToKeycode(dpy, XK_F3)) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, kc_f3, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-                    if (xcb_keycode_t kc_sp = XKeysymToKeycode(dpy, XK_space)) xcb_grab_key(conn, 1, screen->root, XCB_MOD_MASK_1 | m, kc_sp, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-
-
-                    xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 1, XCB_MOD_MASK_1 | m);
-                    xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 3, XCB_MOD_MASK_1 | m);
+                    if (cached_tab) xcb_grab_key(conn, 1, screen->root, alt_mask | m, cached_tab, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+                    if (cached_f4) xcb_grab_key(conn, 1, screen->root, alt_mask | m, cached_f4, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+                    if (cached_ret) xcb_grab_key(conn, 1, screen->root, alt_mask | m, cached_ret, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+                    if (cached_f3) xcb_grab_key(conn, 1, screen->root, alt_mask | m, cached_f3, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+                    if (cached_space) xcb_grab_key(conn, 1, screen->root, alt_mask | m, cached_space, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+                    xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 1, alt_mask | m);
+                    xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 3, alt_mask | m);
                     xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 4, super_mask | m);
                     xcb_grab_button(conn, 1, screen->root, XCB_EVENT_MASK_BUTTON_PRESS, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, 5, super_mask | m);
                 }
@@ -2546,8 +2611,10 @@ private:
                 if (pr && pr->format == 32 && xcb_get_property_value_length(pr) >= 4) mw.pid = *(uint32_t*)xcb_get_property_value(pr);
                 free(pr);
             }
-            mw.is_special_type = (get_window_role(win).rfind("thunarcpp-", 0) == 0) || mw.override_redirect || check_wm_tree_prop(win, atom_win_type, {atom_dock, atom_desktop, atom_notification, atom_popup, atom_toolbar, atom_menu, atom_dropdown, atom_tooltip, atom_splash, atom_utility});
-            mw.is_passive_overlay = (get_window_role(win) == "thunarcpp-osd") || check_wm_tree_prop(win, atom_win_type, {atom_tooltip, atom_notification, atom_splash});
+            mw.cached_role = get_window_role(win);
+            mw.is_non_fs_type = check_wm_tree_prop(win, atom_win_type, {atom_desktop, atom_dock, atom_popup, atom_menu, atom_dropdown, atom_tooltip, atom_notification, atom_toolbar, atom_utility, atom_splash});
+            mw.is_special_type = (mw.cached_role.rfind("thunarcpp-", 0) == 0) || mw.override_redirect || mw.is_non_fs_type;
+            mw.is_passive_overlay = (mw.cached_role == "thunarcpp-osd") || check_wm_tree_prop(win, atom_win_type, {atom_tooltip, atom_notification, atom_splash});
             mw.is_popup_menu = !mw.is_passive_overlay && !is_effective_fullscreen(mw) && check_wm_tree_prop(win, atom_win_type, {atom_popup, atom_menu, atom_dropdown});
             if (mw.is_special_type) mw.sticky = true;
 
@@ -2670,8 +2737,18 @@ private:
             if (windows[win].title_tex) { glDeleteTextures(1, &windows[win].title_tex); windows[win].title_tex = 0; }
             if (windows[win].icon_tex) { glDeleteTextures(1, &windows[win].icon_tex); windows[win].icon_tex = 0; }
             bool was_special = windows[win].is_special_type;
+            bool was_fs = is_effective_fullscreen(windows[win]);
             release_window_texture(windows[win]); windows.erase(win);
             if (was_special) struts_dirty = true;
+            if (was_fs) {
+                restore_preferred_randr_modes();
+                auto* rg = xcb_get_geometry_reply(conn, xcb_get_geometry(conn, screen->root), nullptr);
+                if (rg && rg->width > 0 && rg->height > 0) handle_screen_resize(rg->width, rg->height);
+                free(rg);
+                XUngrabKeyboard(dpy, CurrentTime);
+                XUngrabPointer(dpy, CurrentTime);
+                xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, screen->root, XCB_CURRENT_TIME);
+            }
             stacking_order.erase(std::remove(stacking_order.begin(), stacking_order.end(), win), stacking_order.end());
             wm_update_client_list();
             redraw_frames = 2;
@@ -2748,15 +2825,16 @@ private:
             if (unredirected_win == last_shape_unredir) return;
             last_shape_unredir = unredirected_win;
             if (unredirected_win != XCB_NONE) {
-                XRectangle empty_r = {0, 0, 0, 0};
-                XShapeCombineRectangles(dpy, overlay_win, ShapeBounding, 0, 0, &empty_r, 1, ShapeSet, Unsorted);
-                if (gl_child_win != XCB_NONE && gl_child_win != overlay_win) XShapeCombineRectangles(dpy, gl_child_win, ShapeBounding, 0, 0, &empty_r, 1, ShapeSet, Unsorted);
+                if (overlay_win != XCB_NONE) xcb_unmap_window(conn, overlay_win);
             } else {
-                XShapeCombineMask(dpy, overlay_win, ShapeBounding, 0, 0, None, ShapeSet);
-                if (gl_child_win != XCB_NONE && gl_child_win != overlay_win) XShapeCombineMask(dpy, gl_child_win, ShapeBounding, 0, 0, None, ShapeSet);
+                if (overlay_win != XCB_NONE) {
+                    xcb_map_window(conn, overlay_win);
+                    uint32_t top = XCB_STACK_MODE_ABOVE;
+                    xcb_configure_window(conn, overlay_win, XCB_CONFIG_WINDOW_STACK_MODE, &top);
+                }
                 set_overlay_passthrough(!expose_overview);
             }
-            XFlush(dpy);
+            xcb_flush(conn);
         }
 
         void render() {
@@ -3162,11 +3240,13 @@ private:
             update_fullscreen_unredirect();
             sync_overlay_unredirect_shape();
             if (unredirected_win != XCB_NONE) { glFlush(); flush_frame_drawn_events(); xcb_flush(conn); XFlush(dpy); return; }
-            if (cfg.vsync && glXGetVideoSyncSGI && glXWaitVideoSyncSGI && !is_software_gl) {
+            bool has_fs_game = false;
+            for (const auto& kv : windows) if (is_effective_fullscreen(kv.second)) { has_fs_game = true; break; }
+            if (cfg.vsync && !has_fs_game && glXGetVideoSyncSGI && glXWaitVideoSyncSGI && !is_software_gl) {
                 unsigned int vblank_cnt = 0;
                 if (glXGetVideoSyncSGI(&vblank_cnt) == 0) glXWaitVideoSyncSGI(1, 0, &vblank_cnt);
             }
-            if (expose_progress > 0.001f || alt_tab_active || ws_osd_alpha > 0.01f || win_menu.active || fx_dlg.active || snap_preview != 0) full_redraw = true;
+            if (redraw_frames > 0 || expose_progress > 0.001f || alt_tab_active || ws_osd_alpha > 0.01f || win_menu.active || fx_dlg.active || snap_preview != 0) full_redraw = true;
             if (glXCopySubBufferMESA) {
                 if (full_redraw || dirty_x1 <= dirty_x0 || dirty_y1 <= dirty_y0) {
                     glXCopySubBufferMESA(dpy, glx_overlay_win, 0, 0, sw, sh);
@@ -3215,8 +3295,9 @@ private:
                         auto* rg = xcb_get_geometry_reply(conn, xcb_get_geometry(conn, screen->root), nullptr);
                         if (rg && rg->width > 0 && rg->height > 0) {
                             XRRScreenChangeNotifyEvent xev{};
-                            xev.type = RRScreenChangeNotify; xev.display = dpy; xev.window = screen->root;
-                            xev.root = screen->root; xev.width = rg->width; xev.height = rg->height;
+                            xev.type = randr_event_base + RRScreenChangeNotify;
+                            xev.display = dpy; xev.window = screen->root; xev.root = screen->root;
+                            xev.width = rg->width; xev.height = rg->height;
                             XRRUpdateConfiguration(reinterpret_cast<XEvent*>(&xev));
                             handle_screen_resize(rg->width, rg->height);
                         }
@@ -3268,7 +3349,7 @@ private:
                     } else if (type == XCB_KEY_RELEASE && alt_tab_active) {
                         auto* ke = reinterpret_cast<xcb_key_release_event_t*>(event);
                         bool is_alt_key = (ke->detail == cached_alt_l || ke->detail == cached_alt_r);
-                        bool alt_still_held = ((ke->state & XCB_MOD_MASK_1) != 0) && !is_alt_key;
+                        bool alt_still_held = ((ke->state & alt_mask) != 0) && !is_alt_key;
                         if (!alt_still_held) {
                             xcb_ungrab_keyboard(conn, XCB_CURRENT_TIME);
                             alt_tab_active = false;
@@ -3281,7 +3362,12 @@ private:
                                         hid_fs = true;
                                     }
                                 }
-                                if (hid_fs) restore_preferred_randr_modes();
+                                if (hid_fs) {
+                                    restore_preferred_randr_modes();
+                                    auto* rg = xcb_get_geometry_reply(conn, xcb_get_geometry(conn, screen->root), nullptr);
+                                    if (rg && rg->width > 0 && rg->height > 0) handle_screen_resize(rg->width, rg->height);
+                                    free(rg);
+                                }
                                 focus_window(target_w);
                             }
                             alt_tab_list.clear(); redraw_frames = 2; xcb_flush(conn);
@@ -3308,13 +3394,13 @@ private:
                             else if (ke->detail == cached_down) { win_menu.hover_idx = (win_menu.hover_idx + 1) % 11; redraw_frames = 2; }
                             else if (ke->detail == cached_up) { win_menu.hover_idx = (win_menu.hover_idx + 10) % 11; redraw_frames = 2; }
                             else if (ke->detail == cached_ret && win_menu.hover_idx >= 0) { exec_win_menu(win_menu.hover_idx); }
-                            else if (ke->detail == XKeysymToKeycode(dpy, XK_n)) { exec_win_menu(0); }
-                            else if (ke->detail == XKeysymToKeycode(dpy, XK_x) || ke->detail == XKeysymToKeycode(dpy, XK_m) || ke->detail == XKeysymToKeycode(dpy, XK_r)) { exec_win_menu(1); }
-                            else if (ke->detail == XKeysymToKeycode(dpy, XK_s)) { exec_win_menu(2); }
-                            else if (ke->detail == XKeysymToKeycode(dpy, XK_a)) { exec_win_menu(3); }
-                            else if (ke->detail == XKeysymToKeycode(dpy, XK_f)) { exec_win_menu(4); }
-                            else if (ke->detail == XKeysymToKeycode(dpy, XK_e)) { exec_win_menu(9); }
-                            else if (ke->detail == XKeysymToKeycode(dpy, XK_c)) { exec_win_menu(10); }
+                            else if (ke->detail == cached_n) { exec_win_menu(0); }
+                            else if (ke->detail == cached_x || ke->detail == cached_m || ke->detail == cached_r) { exec_win_menu(1); }
+                            else if (ke->detail == cached_s) { exec_win_menu(2); }
+                            else if (ke->detail == cached_a) { exec_win_menu(3); }
+                            else if (ke->detail == cached_f) { exec_win_menu(4); }
+                            else if (ke->detail == cached_e) { exec_win_menu(9); }
+                            else if (ke->detail == cached_c) { exec_win_menu(10); }
                             free(event); continue;
                         }
                         if (alt_tab_active && ke->detail == cached_esc) {
@@ -3322,10 +3408,10 @@ private:
                             alt_tab_active = false; alt_tab_list.clear(); redraw_frames = 2; xcb_flush(conn);
                             free(event); continue;
                         }
-                        if (ke->detail == cached_tab && (ke->state & XCB_MOD_MASK_1)) {
+                        if (ke->detail == cached_tab && (ke->state & alt_mask)) {
                             if (expose_overview) { expose_overview = false; set_overlay_passthrough(true); }
                             if (ke->time - last_key_time > 80) { last_key_time = ke->time; wm_cycle_windows((ke->state & XCB_MOD_MASK_SHIFT) != 0); }
-                        } else if (((ke->detail == cached_f && (ke->state & super_mask)) || (ke->detail == cached_ret && (ke->state & XCB_MOD_MASK_1) && !(ke->state & XCB_MOD_MASK_CONTROL))) && active_client != XCB_NONE && windows.count(active_client) && (ke->time - last_key_time > 180)) {
+                        } else if (((ke->detail == cached_f && (ke->state & super_mask)) || (ke->detail == cached_ret && (ke->state & alt_mask) && !(ke->state & XCB_MOD_MASK_CONTROL))) && active_client != XCB_NONE && windows.count(active_client) && (ke->time - last_key_time > 180)) {
                             last_key_time = ke->time;
                             wm_toggle_fullscreen(windows[active_client], 2);
                         } else if (ke->detail == cached_d && (ke->state & super_mask) && (ke->time - last_key_time > 180)) {
@@ -3369,10 +3455,10 @@ private:
                             }
                         } else if (ke->detail == cached_q && (ke->state & super_mask) && (ke->state & XCB_MOD_MASK_SHIFT)) {
                             g_running = 0;
-                        } else if ((ke->detail == XKeysymToKeycode(dpy, XK_F3) || ke->detail == XKeysymToKeycode(dpy, XK_space)) && (ke->state & XCB_MOD_MASK_1) && !(ke->state & XCB_MOD_MASK_CONTROL) && active_client != XCB_NONE && windows.count(active_client) && !windows[active_client].is_special_type) {
+                        } else if ((ke->detail == cached_f3 || ke->detail == cached_space) && (ke->state & alt_mask) && !(ke->state & XCB_MOD_MASK_CONTROL) && active_client != XCB_NONE && windows.count(active_client) && !windows[active_client].is_special_type) {
                             ManagedWindow& mw = windows[active_client];
                             open_win_menu(active_client, (float)mw.x + 12.0f, (float)mw.y + titlebar_h(), 0);
-                        } else if (ke->detail == cached_f4 && (ke->state & XCB_MOD_MASK_1) && !(ke->state & XCB_MOD_MASK_CONTROL) && active_client != XCB_NONE && windows.count(active_client) && !windows[active_client].is_special_type) {
+                        } else if (ke->detail == cached_f4 && (ke->state & alt_mask) && !(ke->state & XCB_MOD_MASK_CONTROL) && active_client != XCB_NONE && windows.count(active_client) && !windows[active_client].is_special_type) {
                             wm_close_window(active_client);
                         } else if ((ke->state & super_mask) && active_client != XCB_NONE && windows.count(active_client) && (ke->detail == cached_left || ke->detail == cached_right || ke->detail == cached_up || ke->detail == cached_down)) {
                             ManagedWindow& mw = windows[active_client];
@@ -3415,8 +3501,10 @@ private:
                                 std::string tcmd = cfg.terminal_cmd;
                                 if (tcmd == "auto" || tcmd.empty()) {
                                     tcmd = "if command -v xfce4-terminal >/dev/null 2>&1; then "
-                                           "if [ -z \"$TPP_XSESSION\" ] && [ -n \"$DBUS_SESSION_BUS_ADDRESS\" ]; then exec xfce4-terminal; "
-                                           "elif xfce4-terminal --help 2>/dev/null | grep -q -- '--disable-server'; then exec xfce4-terminal --disable-server; "
+                                           "case \"${XDG_CURRENT_DESKTOP:-}:${DESKTOP_SESSION:-}\" in "
+                                           "*XFCE*|*xfce*) if [ -z \"$TPP_XSESSION\" ] && [ -n \"$DBUS_SESSION_BUS_ADDRESS\" ]; then exec xfce4-terminal; fi ;; "
+                                           "esac; "
+                                           "if xfce4-terminal --help 2>/dev/null | grep -q -- '--disable-server'; then exec xfce4-terminal --disable-server; "
                                            "else exec xfce4-terminal; fi; "
                                            "fi; for t in alacritty kitty konsole gnome-terminal ptyxis lxterminal xterm; do "
                                            "command -v \"$t\" >/dev/null 2>&1 && exec \"$t\"; done";
@@ -3441,10 +3529,11 @@ private:
                                     bool q_top = (snap_preview == 4 || snap_preview == 6);
                                     bool q_bot = (snap_preview == 5 || snap_preview == 7);
                                     mw.saved_x = drag_orig_x; mw.saved_y = drag_orig_y; mw.saved_w = drag_orig_w; mw.saved_h = drag_orig_h;
-                                    mw.x = right ? (mon.x + mon.w / 2) : mon.x;
-                                    mw.y = q_bot ? (mon.y + mon.h / 2) : mon.y;
-                                    mw.width = mon.w / 2;
-                                    mw.height = (q_top || q_bot) ? (mon.h / 2) : mon.h;
+                                    int sw_t = mon.w / 2, sh_t = (q_top || q_bot) ? (mon.h / 2) : mon.h;
+                                    apply_size_hints(mw, sw_t, sh_t);
+                                    mw.x = right ? (mon.x + mon.w - sw_t) : mon.x;
+                                    mw.y = q_bot ? (mon.y + mon.h - sh_t) : mon.y;
+                                    mw.width = (uint16_t)sw_t; mw.height = (uint16_t)sh_t;
                                     uint32_t v[4] = {(uint32_t)mw.x, (uint32_t)(mw.y + th), (uint32_t)mw.width, (uint32_t)std::max(40, (int)mw.height - th)};
                                     xcb_configure_window(conn, mw.id, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, v);
                                     bind_window_texture(mw);
@@ -3604,7 +3693,7 @@ private:
                             ManagedWindow& mw = windows[hit];
                             int lx = e->root_x - mw.x, ly = e->root_y - mw.y;
                             bool in_title = (!mw.no_decor && ly >= -4 && ly <= (int)titlebar_h() + 2);
-                            bool alt_held = (e->state & XCB_MOD_MASK_1);
+                            bool alt_held = (e->state & alt_mask);
                             DragMode edge = DRAG_NONE;
                             if (!mw.no_decor && !mw.is_maximized) {
                                 bool on_r = (lx >= mw.width - 7), on_b = (ly >= mw.height - 7), on_l = (lx <= 6), on_t = (ly <= 5);
@@ -3687,13 +3776,15 @@ private:
                         bool tracked = windows.count(e->window) > 0;
                         if (tracked && (windows[e->window].is_fullscreen || windows[e->window].is_maximized)) {
                             ManagedWindow& mw = windows[e->window];
-                            if (mw.is_fullscreen && (e->value_mask & (XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT))) {
-                                update_monitors();
-                                MonitorRect fm = get_window_monitor(mw, false);
-                                mw.x = fm.x; mw.y = fm.y; mw.width = fm.w; mw.height = fm.h;
+                            if (mw.is_fullscreen) {
+                                if (e->value_mask & XCB_CONFIG_WINDOW_X) mw.x = e->x;
+                                if (e->value_mask & XCB_CONFIG_WINDOW_Y) mw.y = e->y;
+                                if (e->value_mask & XCB_CONFIG_WINDOW_WIDTH) mw.width = std::max<uint16_t>(1, e->width);
+                                if (e->value_mask & XCB_CONFIG_WINDOW_HEIGHT) mw.height = std::max<uint16_t>(1, e->height);
                                 mw.cur_x = mw.x; mw.cur_y = mw.y; mw.cur_w = mw.width; mw.cur_h = mw.height;
-                                uint32_t fv[4] = {(uint32_t)fm.x, (uint32_t)fm.y, (uint32_t)fm.w, (uint32_t)fm.h};
+                                uint32_t fv[4] = {(uint32_t)mw.x, (uint32_t)mw.y, (uint32_t)mw.width, (uint32_t)mw.height};
                                 xcb_configure_window(conn, e->window, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, fv);
+                                update_fullscreen_unredirect();
                             }
                             int th_m = mw.no_decor ? 0 : (int)titlebar_h();
                             xcb_configure_notify_event_t cn{};
@@ -3921,7 +4012,10 @@ private:
                                     windows[old_frame].client_id = XCB_NONE;
                             }
                             if (!windows.count(re->window)) {
-                                add_window(re->window, false);
+                                auto* ra = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, re->window), nullptr);
+                                bool is_mapped = (ra && ra->map_state != XCB_MAP_STATE_UNMAPPED);
+                                free(ra);
+                                add_window(re->window, is_mapped);
                                 wm_update_client_list();
                             }
                         } else if (windows.count(re->window) && !windows[re->window].closing) {
@@ -3959,8 +4053,10 @@ private:
                             bool prev_no_decor = mw.no_decor;
                             mw.is_fullscreen = check_wm_tree_prop(gwin, atom_wm_state, {atom_state_fullscreen});
                             if (!is_frame_focused(mw)) mw.urgent = check_window_urgent(gwin);
-                            mw.is_special_type = (get_window_role(gwin).rfind("thunarcpp-", 0) == 0) || mw.override_redirect || check_wm_tree_prop(gwin, atom_win_type, {atom_dock, atom_desktop, atom_notification, atom_popup, atom_toolbar, atom_menu, atom_dropdown, atom_tooltip, atom_splash, atom_utility});
-                            mw.is_passive_overlay = (get_window_role(gwin) == "thunarcpp-osd") || check_wm_tree_prop(gwin, atom_win_type, {atom_tooltip, atom_notification, atom_splash});
+                            mw.cached_role = get_window_role(gwin);
+                            mw.is_non_fs_type = check_wm_tree_prop(gwin, atom_win_type, {atom_desktop, atom_dock, atom_popup, atom_menu, atom_dropdown, atom_tooltip, atom_notification, atom_toolbar, atom_utility, atom_splash});
+                            mw.is_special_type = (mw.cached_role.rfind("thunarcpp-", 0) == 0) || mw.override_redirect || mw.is_non_fs_type;
+                            mw.is_passive_overlay = (mw.cached_role == "thunarcpp-osd") || check_wm_tree_prop(gwin, atom_win_type, {atom_tooltip, atom_notification, atom_splash});
                             mw.is_popup_menu = !mw.is_passive_overlay && !is_effective_fullscreen(mw) && check_wm_tree_prop(gwin, atom_win_type, {atom_popup, atom_menu, atom_dropdown});
                             mw.has_csd = !mw.is_special_type && is_client_decorated(gwin);
                             bool now_max = check_wm_tree_prop(gwin, atom_wm_state, {atom_max_h, atom_max_v});
@@ -3974,8 +4070,16 @@ private:
                             mw.cached_layer = compute_window_layer(gwin, mw);
                             if (!prev_no_decor && mw.no_decor) {
                                 if (mw.is_special_type) mw.sticky = true;
-                                auto* cg = xcb_get_geometry_reply(conn, xcb_get_geometry(conn, gwin), nullptr);
-                                if (cg) { mw.x = cg->x; mw.y = cg->y; mw.width = cg->width; mw.height = cg->height; mw.cur_x = mw.x; mw.cur_y = mw.y; mw.cur_w = mw.width; mw.cur_h = mw.height; free(cg); }
+                                if (mw.is_fullscreen) {
+                                    MonitorRect fm = get_window_monitor(mw, false);
+                                    mw.x = fm.x; mw.y = fm.y; mw.width = fm.w; mw.height = fm.h;
+                                    uint32_t fv[4] = {(uint32_t)fm.x, (uint32_t)fm.y, (uint32_t)fm.w, (uint32_t)fm.h};
+                                    xcb_configure_window(conn, gwin, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, fv);
+                                } else {
+                                    auto* cg = xcb_get_geometry_reply(conn, xcb_get_geometry(conn, gwin), nullptr);
+                                    if (cg) { mw.x = cg->x; mw.y = cg->y; mw.width = cg->width; mw.height = cg->height; free(cg); }
+                                }
+                                mw.cur_x = mw.x; mw.cur_y = mw.y; mw.cur_w = mw.width; mw.cur_h = mw.height;
                                 bind_window_texture(mw);
                                 sync_decor_input_window(mw);
                                 mw.opacity = 1.0f; mw.scale = 1.0f;
@@ -4091,6 +4195,9 @@ private:
                     }
                     dirty_windows.clear();
                 }
+                if (unredirected_win != XCB_NONE && !animating && !alt_tab_active && !win_menu.active && !fx_dlg.active && !expose_overview) {
+                    redraw_frames = 0;
+                }
                 if (redraw_frames > 0 || animating) {
                     render();
                     if (redraw_frames > 0) redraw_frames--;
@@ -4114,28 +4221,33 @@ private:
                         for (const auto& kv : windows)
                             if (is_effective_fullscreen(kv.second)) { active_fs = kv.first; break; }
                     }
-                    int wait_ms = (active_fs != XCB_NONE && !alt_tab_active) ? 35 : 250;
-                    poll(fds, (inotify_fd >= 0) ? 2 : 1, wait_ms);
+                    int wait_ms = (active_fs != XCB_NONE && !alt_tab_active) ? 25 : 100;
+                    if (g_running) poll(fds, (inotify_fd >= 0) ? 2 : 1, wait_ms);
                     if (active_fs != XCB_NONE && !alt_tab_active && cached_tab && (cached_alt_l || cached_alt_r)) {
-                        char km[32] = {0};
-                        XQueryKeymap(dpy, km);
-                        auto key_down = [&](xcb_keycode_t kc) { return kc > 0 && ((km[kc >> 3] >> (kc & 7)) & 1); };
-                        if ((key_down(cached_alt_l) || key_down(cached_alt_r)) && key_down(cached_tab)) {
-                            for (auto& kv : windows) {
-                                if (is_effective_fullscreen(kv.second)) {
-                                    wm_minimize_window(kv.second);
-                                    kv.second.minimized_hidden = true;
-                                    release_window_texture(kv.second);
+                        auto* kmr = xcb_query_keymap_reply(conn, xcb_query_keymap(conn), nullptr);
+                        if (kmr) {
+                            auto key_down = [&](xcb_keycode_t kc) { return kc > 0 && ((kmr->keys[kc >> 3] >> (kc & 7)) & 1); };
+                            if ((key_down(cached_alt_l) || key_down(cached_alt_r)) && key_down(cached_tab)) {
+                                for (auto& kv : windows) {
+                                    if (is_effective_fullscreen(kv.second)) {
+                                        wm_minimize_window(kv.second);
+                                        kv.second.minimized_hidden = true;
+                                        release_window_texture(kv.second);
+                                    }
                                 }
+                                restore_preferred_randr_modes();
+                                auto* rg = xcb_get_geometry_reply(conn, xcb_get_geometry(conn, screen->root), nullptr);
+                                if (rg && rg->width > 0 && rg->height > 0) handle_screen_resize(rg->width, rg->height);
+                                free(rg);
+                                update_fullscreen_unredirect();
+                                XUngrabKeyboard(dpy, CurrentTime);
+                                XUngrabPointer(dpy, CurrentTime);
+                                xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, screen->root, XCB_CURRENT_TIME);
+                                wm_cycle_windows(key_down(cached_shift_l) || key_down(cached_shift_r));
+                                redraw_frames = 2;
+                                xcb_flush(conn); XFlush(dpy);
                             }
-                            restore_preferred_randr_modes();
-                            update_fullscreen_unredirect();
-                            xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, screen->root, XCB_CURRENT_TIME);
-                            XUngrabKeyboard(dpy, CurrentTime);
-                            XUngrabPointer(dpy, CurrentTime);
-                            wm_cycle_windows(key_down(cached_shift_l) || key_down(cached_shift_r));
-                            redraw_frames = 2;
-                            xcb_flush(conn); XFlush(dpy);
+                            free(kmr);
                         }
                     }
                 }
@@ -4166,8 +4278,7 @@ private:
                 if (dpy) { XCloseDisplay(dpy); dpy = nullptr; }
                 return;
             }
-            if (alt_tab_active || win_menu.active || fx_dlg.active) { xcb_ungrab_keyboard(conn, XCB_CURRENT_TIME); alt_tab_active = win_menu.active = fx_dlg.active = false; }
-            if (drag_mode != DRAG_NONE) { xcb_ungrab_pointer(conn, XCB_CURRENT_TIME); drag_mode = DRAG_NONE; }
+            cancel_all_grabs();
             if (unredirected_win != XCB_NONE) { xcb_composite_redirect_window(conn, unredirected_win, XCB_COMPOSITE_REDIRECT_MANUAL); unredirected_win = XCB_NONE; }
             if (inotify_fd >= 0) { close(inotify_fd); inotify_fd = -1; }
             restore_preferred_randr_modes();
@@ -4181,8 +4292,12 @@ private:
                 xcb_unmap_window(conn, overlay_win);
                 overlay_win = XCB_NONE;
             }
-            xcb_composite_unredirect_subwindows(conn, screen->root, XCB_COMPOSITE_REDIRECT_MANUAL);
-            xcb_composite_release_overlay_window(conn, screen->root);
+            if (subwindows_redirected) {
+                xcb_composite_unredirect_subwindows(conn, screen->root, XCB_COMPOSITE_REDIRECT_MANUAL);
+                xcb_composite_release_overlay_window(conn, screen->root);
+                subwindows_redirected = false;
+            }
+            g_crash_conn = nullptr; g_crash_root = XCB_NONE;
             // Restore ALL windows (including minimized & other workspaces) to NormalState and map them before releasing WM_S0
             for (auto& kv : windows) {
                 xcb_window_t id = kv.first;
@@ -4267,6 +4382,11 @@ private:
 };
 void handle_sig(int sig) {
     if (sig == SIGSEGV || sig == SIGABRT) {
+        if (g_crash_conn && g_crash_root != XCB_NONE) {
+            xcb_composite_unredirect_subwindows(g_crash_conn, g_crash_root, XCB_COMPOSITE_REDIRECT_MANUAL);
+            xcb_composite_release_overlay_window(g_crash_conn, g_crash_root);
+            xcb_flush(g_crash_conn);
+        }
 #ifdef __GLIBC__
         void* frames[32];
         int n = backtrace(frames, 32);
